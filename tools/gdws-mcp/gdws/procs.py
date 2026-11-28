@@ -21,7 +21,19 @@ BREAKAWAY = 0x01000000
 
 
 class Procs:
-    """Everything that touches processes, so tests can replace it."""
+    """Everything that touches processes, so tests can replace it.
+
+    `platform` is the machine's ("windows" or "linux"); it decides exe names and how below-normal priority is set
+    (BELOW_NORMAL_PRIORITY_CLASS on Windows, nice on Linux). Defaults to the host's.
+    """
+
+    def __init__(self, platform: str | None = None, nice: int = 10):
+        self.platform = platform or ("windows" if WIN else "linux")
+        self.nice = nice
+
+    @property
+    def win(self) -> bool:
+        return self.platform == "windows"
 
     def pid_alive(self, pid: int | None) -> bool:
         if not pid:
@@ -41,16 +53,11 @@ class Procs:
     def image_running(self, name: str) -> bool:
         if not name:
             return False
-        want = name.lower()
-        want_exe = want if want.endswith(".exe") else want + ".exe"
-        for n in self._names():
-            if n in (want, want_exe):
-                return True
-        return False
+        return image_matches(self._names(), name, self.platform)
 
     def count_games(self) -> int:
-        """melee*.exe processes on the machine (agent runs, oracles' engines, the owner's game)."""
-        return sum(1 for n in self._names() if n.startswith("melee") and (n.endswith(".exe") or "." not in n))
+        """melee* game processes on the machine (agent runs, oracles' engines, the owner's game)."""
+        return count_game_names(self._names(), self.platform)
 
     def _names(self) -> list[str]:
         if psutil:
@@ -63,7 +70,11 @@ class Procs:
         if WIN:  # pragma: no cover
             r = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True)
             return [ln.split(",")[0].strip('"').lower() for ln in r.stdout.splitlines() if ln]
-        return []
+        try:  # pragma: no cover - Linux without psutil
+            return [Path(f"/proc/{d}/comm").read_text().strip().lower() for d in os.listdir("/proc") if d.isdigit()
+                    and os.path.exists(f"/proc/{d}/comm")]
+        except OSError:
+            return []
 
     def run(self, cmd: list[str], cwd: Path, env: dict, log: Path, timeout: float | None = None) -> int:
         """Run to completion at below-normal priority, output appended to `log`. Returns the exit code (124 on timeout)."""
@@ -73,7 +84,7 @@ class Procs:
             f.write(f"\n$ {' '.join(map(str, cmd))}\n".encode())
             f.flush()
             p = subprocess.Popen(cmd, cwd=str(cwd), env=full_env, stdout=f, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, **_prio_kwargs(detached=False))
+                                 stdin=subprocess.DEVNULL, **prio_kwargs(self.platform, detached=False, nice=self.nice))
             try:
                 return p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -87,12 +98,12 @@ class Procs:
         full_env = {**os.environ, **env}
         f = open(log, "ab")
         try:
-            kw = _prio_kwargs(detached=True)
+            kw = prio_kwargs(self.platform, detached=True, nice=self.nice)
             try:
                 p = subprocess.Popen(cmd, cwd=str(cwd), env=full_env, stdout=f, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, **kw)
             except OSError:
-                if WIN:  # the job object may forbid breakaway
+                if self.win:  # the job object may forbid breakaway
                     kw["creationflags"] &= ~BREAKAWAY
                 p = subprocess.Popen(cmd, cwd=str(cwd), env=full_env, stdout=f, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, **kw)
@@ -101,16 +112,44 @@ class Procs:
             f.close()
 
 
-def _prio_kwargs(detached: bool) -> dict:
-    if WIN:
+def prio_kwargs(platform: str, detached: bool, nice: int = 10) -> dict:
+    """Popen kwargs for a below-normal child: a priority class on Windows, os.nice(n) in the child on Linux."""
+    if platform == "windows":
         flags = BELOW_NORMAL
         if detached:
             flags |= NEW_GROUP | NO_WINDOW | BREAKAWAY
         return {"creationflags": flags}
-    kw = {"preexec_fn": lambda: os.nice(5)}
+    kw = {"preexec_fn": _nicer(nice)}
     if detached:
         kw["start_new_session"] = True
     return kw
+
+
+def _nicer(n: int):
+    def f():  # runs in the child between fork and exec
+        try:
+            os.nice(n)
+        except OSError:
+            pass
+    return f
+
+
+def image_matches(names: list[str], want: str, platform: str) -> bool:
+    """Whether a process image `want` (with or without .exe) is among `names` (lower case)."""
+    if not want:
+        return False
+    w = want.lower()
+    stem = w[:-4] if w.endswith(".exe") else w
+    if platform == "windows":
+        return any(n in (stem, stem + ".exe") for n in names)
+    # Linux: comm is the file name without an extension, cut to 15 characters
+    return any(n in (stem, w) or (len(stem) > 15 and n == stem[:15]) for n in names)
+
+
+def count_game_names(names: list[str], platform: str) -> int:
+    if platform == "windows":
+        return sum(1 for n in names if n.startswith("melee") and (n.endswith(".exe") or "." not in n))
+    return sum(1 for n in names if n.startswith("melee") and "." not in n)
 
 
 def kill_tree(pid: int) -> None:

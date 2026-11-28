@@ -1,0 +1,12 @@
+# Runs gdws-watcher.service every 5 minutes, starting 2 minutes after login/boot.
+[Unit]
+Description=gdws watcher every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=gdws-watcher.service
+
+[Install]
+WantedBy=timers.target
