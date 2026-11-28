@@ -1,0 +1,193 @@
+"""Pure rule logic: no processes, no network. Each rule names the memory note it encodes."""
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path, PurePath
+
+from .config import Config
+
+# ---------------------------------------------------------------- build (owner-builds-real-net, pc-memory-limits)
+
+FEATURE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/-]{0,60}$")
+REAL_NET = "real-net"
+NO_REAL_NET_MARKER = b"wss: needs a build with"
+
+
+def build_command(kind: str, features: list[str] | None, jobs: int = 8, profile: str | None = None):
+    """The cargo command for a lane build. Returns (args, profile, features).
+
+    kind="owner": always release, always --features real-net (owner-builds-real-net).
+    kind="agent": --profile fast unless asked otherwise (candidate-exe-own-target: fast hashes == release).
+    """
+    if kind not in ("agent", "owner"):
+        raise ValueError("kind must be 'agent' or 'owner'")
+    feats: list[str] = []
+    for f in features or []:
+        for part in str(f).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if not FEATURE_RE.match(part):
+                raise ValueError(f"bad feature name {part!r}")
+            if part not in feats:
+                feats.append(part)
+    if kind == "owner":
+        if REAL_NET not in feats:
+            feats.insert(0, REAL_NET)
+        profile = "release"
+    else:
+        profile = profile or "fast"
+    if profile not in ("fast", "release", "perf"):
+        raise ValueError("profile must be fast, release or perf")
+    args = ["build", "-p", "melee", "--bin", "melee", "-j", str(jobs)]
+    args += ["--release"] if profile == "release" else ["--profile", profile]
+    if feats:
+        args += ["--features", ",".join(feats)]
+    return args, profile, feats
+
+
+def exe_lacks_real_net(data: bytes) -> bool:
+    """True when the exe carries the no-real-net error string (owner-builds-real-net: expect 0 hits)."""
+    return NO_REAL_NET_MARKER in data
+
+
+# ---------------------------------------------------------------- game runs
+
+FORCED_GAME_ENV = {
+    "MELEE_INPUT": "n",                 # agent-runs-ignore-adapter (opens no input devices)
+    "MELEE_PAD_IGNORE_ADAPTER": "1",    # agent-runs-ignore-adapter
+    "MELEE_WINDOW_HIDDEN": "1",         # no-os-input-in-tests
+    "MELEE_WINDOW_UNFOCUSED": "1",      # no-os-input-in-tests
+    "MELEE_VOLUME": "3",                # test-volume-3pct
+}
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+_URL_RE = re.compile(r"\b(?:wss?|https?|udp|tcp)://([^/\s:]+|\[[^\]]+\])", re.I)
+_IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+def game_env(lane: str, scenario: str, extra: dict | None = None) -> dict:
+    """The env a lane's game run gets on top of the parent's. Callers cannot override the forced keys."""
+    env = {}
+    for k, v in (extra or {}).items():
+        if not re.match(r"^MELEE_[A-Z0-9_]+$", str(k)):
+            raise ValueError(f"env key {k!r} refused: only MELEE_* keys may be passed")
+        if k in FORCED_GAME_ENV or k == "MELEE_WINDOW_TITLE":
+            raise ValueError(f"env key {k} is fixed by the workspace rules")
+        env[k] = str(v)
+    env.update(FORCED_GAME_ENV)
+    env["MELEE_WINDOW_TITLE"] = f"{lane} agent: {scenario}"     # name-test-windows
+    return env
+
+
+def check_net(net: str, args: list[str], env: dict) -> None:
+    """firewall-prompt-loopback / slippi-real-network: unattended runs use no network, or 127.0.0.1 only."""
+    if net not in ("none", "loopback"):
+        raise ValueError("net must be 'none' or 'loopback' (real network tests wait for the owner)")
+    blob = " ".join([*map(str, args), *map(str, env.values())])
+    if "--mm-real" in blob:
+        raise ValueError("--mm-real is a real-network run; it waits for the owner")
+    hosts = [m.group(1).strip("[]").lower() for m in _URL_RE.finditer(blob)]
+    hosts += _IP_RE.findall(blob)
+    if net == "none" and hosts:
+        raise ValueError(f"net='none' but the run names network addresses: {sorted(set(hosts))}")
+    bad = [h for h in hosts if h not in LOOPBACK_HOSTS and h.strip("[]") not in LOOPBACK_HOSTS]
+    if bad:
+        raise ValueError(f"loopback runs bind and talk to 127.0.0.1 only; refused: {sorted(set(bad))}")
+
+
+# ---------------------------------------------------------------- janitor (agent-disk-hygiene)
+
+DISC_EXTS = {".iso", ".gcm", ".ciso", ".gcz", ".rvz", ".wbfs", ".wia", ".nkit", ".dol", ".tgc"}
+REPLAY_EXTS = {".slp", ".slpz"}
+# Relative to the workspace root, lower case. Neither these nor their ancestors are ever deleted.
+PROTECTED_PREFIXES = [
+    "_build/replays", "_build/dolphin-oracle", "_build/dolphin-peer", "_build/sccache", "_build/slp",
+    "scratch/slippiplay", "scratch/replayset", "scratch/replays-ext", "scratch/gdws", "scratch/slippi-upstream",
+    "melee", ".git", ".env", "gang-steals",
+]
+PROTECTED_WORDS = ("replay", "sccache", "slippiplay", "dolphin-oracle", "dolphin-peer")
+
+
+def _rel_parts(path: Path, base: Path) -> list[str] | None:
+    try:
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(base))
+    except ValueError:            # another drive
+        return None
+    if rel == ".":
+        return []
+    parts = PurePath(rel).parts
+    if parts and parts[0] == "..":
+        return None
+    return [p.lower() for p in parts]
+
+
+def name_protected(name: str) -> str | None:
+    """A file/dir name that is never deleted wherever it is."""
+    low = name.lower()
+    ext = os.path.splitext(low)[1]
+    if ext in DISC_EXTS:
+        return "disc image / disc data"
+    if ext in REPLAY_EXTS:
+        return "replay file"
+    if low == ".env" or low.startswith(".env"):
+        return "secrets file"
+    for w in PROTECTED_WORDS:
+        if w in low:
+            return f"protected name ({w})"
+    return None
+
+
+def protected_reason(path: Path, cfg: Config) -> str | None:
+    """Why `path` must never be deleted by the janitor, or None when a rule may delete it.
+
+    Only paths inside the workspace root or inside Claude's temp dir are deletable at all; the roots themselves,
+    the protected trees and every ancestor of a protected tree are not.
+    """
+    parts = _rel_parts(path, cfg.root)
+    if parts is not None:
+        if not parts:
+            return "the workspace root"
+        joined = "/".join(parts)
+        for pre in PROTECTED_PREFIXES:
+            if joined == pre or joined.startswith(pre + "/") or pre.startswith(joined + "/"):
+                return f"protected tree ({pre})"
+        for p in parts:
+            r = name_protected(p)
+            if r:
+                return r
+        if parts[0] == "worktrees" and len(parts) <= 2:
+            return "a worktree root (only lane_close removes worktrees)"
+        return None
+    tparts = _rel_parts(path, cfg.temp_claude)
+    if tparts is not None:
+        if len(tparts) < 2:
+            return "Claude temp root or project dir (only session dirs are deletable)"
+        for p in tparts:
+            r = name_protected(p)
+            if r:
+                return r
+        return None
+    return "outside the workspace"
+
+
+# ---------------------------------------------------------------- notify (Discord: short status lines only)
+
+_WINPATH = re.compile(r"(?:[A-Za-z]:)?[\\/][^\s]*[\\/][^\s]*|[A-Za-z]:[\\/][^\s]*")
+_CODE = re.compile(r"\b[A-Za-z0-9]{1,8}#\d{1,4}\b")      # Slippi connect codes, player tags with a number
+_MENTION = re.compile(r"@(everyone|here)|<@[!&]?\d+>")
+
+
+def sanitize(text: str, max_len: int = 180) -> str:
+    """One short line with no file paths, no player codes/tags, no user names, no pings."""
+    t = " ".join(str(text).split())
+    t = _WINPATH.sub("<path>", t)
+    t = _CODE.sub("<code>", t)
+    t = _MENTION.sub("", t)
+    user = os.environ.get("USERNAME") or os.environ.get("USER")
+    for name in {user, "Gurek"} - {None, ""}:
+        t = re.sub(re.escape(name), "<user>", t, flags=re.I)
+    t = t.strip()
+    if len(t) > max_len:
+        t = t[: max_len - 3].rstrip() + "..."
+    return t or "(empty)"
