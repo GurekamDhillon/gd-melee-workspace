@@ -131,6 +131,14 @@ def _nicer(n: int):
             os.nice(n)
         except OSError:
             pass
+        # No core dumps from agent children: systemd-coredump keeps them on the system partition
+        # (/var/lib/systemd/coredump), and the laptop's / filled with 4 GB of agent cores nobody read (owner, Nov 28:
+        # "dont use the system partition"). Crash triage uses the game's own crashlogs instead.
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except (ImportError, OSError, ValueError):
+            pass
     return f
 
 
