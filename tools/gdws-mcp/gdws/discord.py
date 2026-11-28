@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .config import Config
@@ -97,3 +98,63 @@ def owner_messages(cfg: Config, after: str | None, opener=urllib.request.urlopen
         ref = (m.get("message_reference") or {}).get("message_id")
         out.append({"id": m["id"], "text": text, "hidden": not text, "reply_to": ref})
     return out, newest
+
+
+# ask: a question in the alert channel answered by the owner's reaction (tier 1; owner, Nov 28: "just 1 for now").
+YES_NO = ["✅", "❌"]                                   # ✅ ❌
+NUMBERS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣",
+           "6️⃣", "7️⃣", "8️⃣", "9️⃣"]
+
+
+def _req(tok: str, method: str, path: str, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    h = {"Authorization": f"Bot {tok}", "User-Agent": "DiscordBot (https://github.com, 0.1) gdws-mcp"}
+    if body is not None:
+        h["Content-Type"] = "application/json"
+    if method == "PUT" and body is None:
+        h["Content-Length"] = "0"
+    return urllib.request.Request(f"{API}{path}", data=data, method=method, headers=h)
+
+
+def ask(cfg: Config, question: str, options: list[str] | None = None, opener=urllib.request.urlopen) -> dict:
+    """Post a question that pings the owner, with one reaction per option (✅/❌ when no options; 1️⃣.. otherwise,
+    the options listed in the message). Returns {sent, id, emojis, options}."""
+    creds = configured(cfg)
+    if not creds:
+        return {"sent": False, "reason": "discord not configured"}
+    tok, chan = creds
+    owner = read_env(cfg.env_discord).get("DISCORD_OWNER_ID", "")
+    opts = [sanitize(o) for o in (options or [])][:len(NUMBERS)]
+    emojis = NUMBERS[:len(opts)] if opts else YES_NO
+    lines = [LEVELS["action"] + "GD's Melee: " + sanitize(question)]
+    lines += [f"{e} {o}" for e, o in zip(emojis, opts)] or ["✅ yes   ❌ no"]
+    content = ("<@" + owner + "> " if owner.isdigit() else "") + "\n".join(lines)
+    try:
+        with opener(_req(tok, "POST", f"/channels/{chan}/messages",
+                         {"content": content[:1900], "allowed_mentions": {"parse": [], "users": [owner] if owner.isdigit() else []}}),
+                    timeout=10) as r:
+            mid = json.loads(r.read())["id"]
+        for e in emojis:
+            with opener(_req(tok, "PUT", f"/channels/{chan}/messages/{mid}/reactions/{urllib.parse.quote(e)}/@me"), timeout=10):
+                pass
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+        return {"sent": False, "reason": f"discord: {type(e).__name__}"}
+    return {"sent": True, "id": mid, "emojis": emojis, "options": opts or ["yes", "no"]}
+
+
+def owner_reaction(cfg: Config, msg_id: str, emojis: list[str], opener=urllib.request.urlopen) -> str | None:
+    """The first of `emojis` the owner has reacted with on message `msg_id`, or None."""
+    creds = configured(cfg)
+    owner = read_env(cfg.env_discord).get("DISCORD_OWNER_ID", "")
+    if not creds or not owner.isdigit():
+        return None
+    tok, chan = creds
+    for e in emojis:
+        try:
+            with opener(_req(tok, "GET", f"/channels/{chan}/messages/{msg_id}/reactions/{urllib.parse.quote(e)}?limit=100"),
+                        timeout=10) as r:
+                if any(u.get("id") == owner for u in json.loads(r.read())):
+                    return e
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+    return None

@@ -16,7 +16,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gdws.config import load  # noqa: E402
-from gdws.discord import owner_messages  # noqa: E402
+import json  # noqa: E402
+from gdws.discord import owner_messages, owner_reaction  # noqa: E402
 from gdws.store import EventLog  # noqa: E402
 
 
@@ -27,6 +28,22 @@ def poll(cfg, events: EventLog) -> int:
     for m in msgs:
         text = m["text"] if not m["hidden"] else "(message text hidden from the bot: turn on the Message Content intent, or @mention the bot)"
         events.append("owner_reply", text, level="action", discord_id=m["id"], reply_to=m["reply_to"], hidden=m["hidden"])
+    qf = cfg.state / "questions.json"
+    try:
+        qs = json.loads(qf.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        qs = {}
+    done = []
+    for qid, q in qs.items():
+        e = owner_reaction(cfg, qid, q["emojis"])
+        if e:
+            opt = q["options"][q["emojis"].index(e)]
+            events.append("owner_answer", f"{opt}: {q['question']}", level="action", question_id=qid, emoji=e, option=opt)
+            done.append(qid)
+    if done:
+        for qid in done:
+            qs.pop(qid, None)
+        qf.write_text(json.dumps(qs, ensure_ascii=False, indent=1), encoding="utf-8")
     if newest and newest != after:
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text(newest)

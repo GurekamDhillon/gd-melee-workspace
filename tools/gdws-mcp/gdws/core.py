@@ -577,6 +577,22 @@ class Workspace:
     def events(self, since=None, limit: int = 200) -> dict:
         return self.ev.read(since, limit)
 
+    def ask(self, question: str, options: list[str] | None = None) -> dict:
+        """A question in the owner's Discord channel answered by reaction; the listener turns the answer into an
+        owner_answer event (kind owner_answer, data: question id, emoji, option)."""
+        r = discord.ask(self.cfg, question, options)
+        if r.get("sent"):
+            qf = self.cfg.state / "questions.json"
+            try:
+                qs = json.loads(qf.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                qs = {}
+            qs[r["id"]] = {"question": rules.sanitize(question), "emojis": r["emojis"], "options": r["options"]}
+            qf.parent.mkdir(parents=True, exist_ok=True)
+            qf.write_text(json.dumps(qs, ensure_ascii=False, indent=1), encoding="utf-8")
+            self.ev.append("owner_question", rules.sanitize(question), level="action", question_id=r["id"], options=r["options"])
+        return r
+
     def notify(self, text: str, level: str = "info") -> dict:
         if self.coord:      # the coordinator holds the Discord settings; this machine needs no Discord secret
             body = {"text": rules.sanitize(text), "level": level if level in discord.LEVELS else "info"}

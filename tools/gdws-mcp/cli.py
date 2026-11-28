@@ -15,7 +15,7 @@ from gdws.config import load  # noqa: E402
 from gdws.core import Refused, Workspace  # noqa: E402
 
 TOOLS = ("build", "run_game", "owner_play", "lanes", "lane_open", "lane_close", "disk", "janitor", "merge",
-         "events", "notify", "queue_add", "queue_claim", "queue_update", "queue_status", "machines", "heartbeat")
+         "events", "notify", "ask", "queue_add", "queue_claim", "queue_update", "queue_status", "machines", "heartbeat")
 
 
 def call(ws: Workspace, tool: str, args: dict) -> dict:

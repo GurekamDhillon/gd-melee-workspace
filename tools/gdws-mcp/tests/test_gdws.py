@@ -626,3 +626,34 @@ def test_owner_messages_only_owner_after_start(tmp_path):
     assert newest == "103" and [m["id"] for m in msgs] == ["102", "103"]
     assert msgs[0]["text"] == "yes do it" and msgs[0]["reply_to"] == "101" and not msgs[0]["hidden"]
     assert msgs[1]["hidden"]
+
+
+def test_ask_posts_options_and_reads_only_owner_reaction(tmp_path):
+    import json as _json
+    from types import SimpleNamespace
+    from gdws import discord as dc
+    envf = tmp_path / ".env-discord"
+    envf.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_CHANNEL_ID=123\nDISCORD_OWNER_ID=42\n")
+    cfg = SimpleNamespace(env_discord=envf)
+    calls = []
+
+    class R:
+        def __init__(self, b=None): self.b = b
+        def read(self): return _json.dumps(self.b).encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def opener(req, timeout=10):
+        calls.append((req.get_method(), req.full_url, req.data and _json.loads(req.data)))
+        if req.get_method() == "POST":
+            return R({"id": "555"})
+        if req.get_method() == "GET":
+            return R([{"id": "9"}] if "1%EF%B8%8F" in req.full_url else [{"id": "42"}])
+        return R()
+    r = dc.ask(cfg, "Merge it?", ["merge", "skip"], opener=opener)
+    assert r["sent"] and r["id"] == "555" and r["options"] == ["merge", "skip"]
+    post = calls[0][2]
+    assert post["content"].startswith("<@42> ") and "merge" in post["content"] and post["allowed_mentions"]["users"] == ["42"]
+    assert sum(1 for c in calls if c[0] == "PUT") == 2           # one reaction per option
+    # option 1 was reacted by someone else only; option 2 by the owner
+    assert dc.owner_reaction(cfg, "555", r["emojis"], opener=opener) == r["emojis"][1]

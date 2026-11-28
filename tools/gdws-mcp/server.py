@@ -119,7 +119,15 @@ async def events(since: str | None = None, limit: int = 200) -> dict:
 
 
 @mcp.tool()
-async def notify(text: str, level: Literal["info", "ok", "warn", "error"] = "info") -> dict:
+async def ask(question: str, options: list[str] | None = None) -> dict:
+    """Ask the owner in Discord, answered by tapping a reaction: no options = ✅/❌ yes/no; up to 9 options = 1️⃣..9️⃣.
+    Pings the owner. The answer arrives later as an owner_answer event (events tool, or a session watching
+    events.jsonl); replies typed in the channel arrive as owner_reply events. Paths/tags are stripped."""
+    return await _call(ws.ask, question, options)
+
+
+@mcp.tool()
+async def notify(text: str, level: Literal["info", "ok", "warn", "error", "action"] = "info") -> dict:
     """Post a short status line to the owner's Discord channel. Paths, player codes/tags and user names are stripped.
     A no-op ('discord not configured') until scratch/.env-discord exists."""
     return await _call(ws.notify, text, level)
