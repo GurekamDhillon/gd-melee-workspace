@@ -247,6 +247,8 @@ def load(root: str | os.PathLike | None = None, env: dict | None = None, platfor
         bash=str(get("bash") or _default_bash(plat)),
         max_games=int(get("max_games", 3)),
         jobs=int(get("jobs", 8)),
+        disk_warn_gb=float(get("disk_warn_gb", 25.0)),
+        disk_stop_gb=float(get("disk_stop_gb", 20.0)),
         drives=drives,
         live_sessions=live,
         platform=plat,
