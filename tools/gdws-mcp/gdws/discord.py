@@ -9,7 +9,10 @@ from .config import Config
 from .rules import sanitize
 
 API = "https://discord.com/api/v10"
-LEVELS = {"info": "", "ok": "[ok] ", "warn": "[warn] ", "error": "[error] "}
+LEVELS = {"info": "", "ok": "[ok] ", "warn": "[warn] ", "error": "[error] ", "action": "[needs you] "}
+# Levels that ping the owner (DISCORD_OWNER_ID in the env file): the owner asked for a ping when something needs him
+# (Nov 28). Only that one user can be mentioned; everything else stays silent and no other mention is ever parsed.
+PING_LEVELS = {"action", "error"}
 
 
 def read_env(path) -> dict:
@@ -40,7 +43,12 @@ def post(cfg: Config, text: str, level: str = "info", opener=urllib.request.urlo
     if not creds:
         return {"sent": False, "reason": "discord not configured", "text": line}
     tok, chan = creds
-    body = json.dumps({"content": line, "allowed_mentions": {"parse": []}}).encode()
+    owner = read_env(cfg.env_discord).get("DISCORD_OWNER_ID", "")
+    mentions: dict = {"parse": []}
+    if level in PING_LEVELS and owner.isdigit():
+        line = f"<@{owner}> " + line
+        mentions["users"] = [owner]
+    body = json.dumps({"content": line, "allowed_mentions": mentions}).encode()
     req = urllib.request.Request(f"{API}/channels/{chan}/messages", data=body, method="POST", headers={
         "Authorization": f"Bot {tok}",
         "Content-Type": "application/json",

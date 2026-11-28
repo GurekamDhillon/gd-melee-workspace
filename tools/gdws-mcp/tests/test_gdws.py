@@ -572,3 +572,29 @@ def test_push_command_never_forces():
     cmd = merge_push_command()
     assert cmd == ["push", "pub", "HEAD:refs/heads/rust-port"]
     assert not any("force" in a or a == "-f" or a.startswith("+") for a in cmd)
+
+
+def test_discord_action_pings_only_the_owner(tmp_path):
+    """Nov 28: the owner wants a ping when something needs him; only his id may be mentioned, info stays silent."""
+    import json as _json
+    from types import SimpleNamespace
+    from gdws import discord as dc
+    envf = tmp_path / ".env-discord"
+    envf.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_CHANNEL_ID=123\nDISCORD_OWNER_ID=42\n")
+    cfg = SimpleNamespace(env_discord=envf)
+    sent = []
+
+    class R:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def opener(req, timeout=10):
+        sent.append(_json.loads(req.data))
+        return R()
+    dc.post(cfg, "laptop needs you @everyone", "action", opener=opener)
+    dc.post(cfg, "lane merged", "info", opener=opener)
+    a, i = sent
+    assert a["content"].startswith("<@42> ") and a["allowed_mentions"] == {"parse": [], "users": ["42"]}
+    assert "@everyone" not in a["content"]
+    assert "<@" not in i["content"] and i["allowed_mentions"] == {"parse": []}
