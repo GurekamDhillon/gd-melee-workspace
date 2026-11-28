@@ -1,0 +1,12 @@
+# gdws watcher, one pass (systemd --user). Started every 5 minutes by gdws-watcher.timer.
+# Install: see INSTALL-laptop.md (copy to ~/.config/systemd/user/, then systemctl --user enable --now gdws-watcher.timer).
+[Unit]
+Description=gdws watcher pass (disk low, lane processes ending, coordinator heartbeat)
+
+[Service]
+Type=oneshot
+Environment=GDWS_CONFIG=%h/.config/gdws/config.toml
+ExecStart=%h/gdws/.venv/bin/python %h/gdws/watcher.py --once
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=120

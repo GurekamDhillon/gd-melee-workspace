@@ -1,0 +1,7 @@
+# Files that run on Linux (the laptop, the VPS) keep LF on every checkout.
+*.py text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+*.toml text eol=lf
+deploy/** text eol=lf
+coordinator/** text eol=lf

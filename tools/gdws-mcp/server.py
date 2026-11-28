@@ -22,7 +22,8 @@ mcp = FastMCP("gdws", log_level="WARNING", instructions=(
     "bare melee.exe: they set the private target dir, real-net for owner builds, the agent run env (no input "
     "devices, hidden window, volume 3, titled), loopback-only networking, the build lock and the disk rules. "
     "A refusal names the rule; do not route around it. If a permission gate blocks a step, note it and do the next thing. "
-    "While lanes run, poll events(since=<last seq>) every 20-30 minutes."))
+    "While lanes run, poll events(since=<last seq>) every 20-30 minutes. With a coordinator configured, lanes, the "
+    "merge lock, events and notify are shared across machines, and queue_* / machines() reach the shared queue."))
 ws = Workspace(load())
 
 
@@ -73,9 +74,10 @@ async def lanes() -> dict:
 
 
 @mcp.tool()
-async def lane_open(name: str, branch: str | None = None, base: str = "pub/rust-port") -> dict:
-    """Open a lane: a game-repo worktree at worktrees/<name> on `branch` (new branches start from `base`), or adopt an
-    existing worktree of that name. Refuses under 20 GB free."""
+async def lane_open(name: str, branch: str | None = None, base: str | None = None) -> dict:
+    """Open a lane: a game-repo worktree at worktrees/<name> on `branch` (new branches start from `base`, default the
+    machine's default_base: pub/rust-port on the desktop), or adopt an existing worktree of that name. Refuses under
+    20 GB free. With a coordinator, the lane is also entered in the shared registry."""
     return await _call(ws.lane_open, name, branch, base)
 
 
@@ -121,6 +123,44 @@ async def notify(text: str, level: Literal["info", "ok", "warn", "error"] = "inf
     """Post a short status line to the owner's Discord channel. Paths, player codes/tags and user names are stripped.
     A no-op ('discord not configured') until scratch/.env-discord exists."""
     return await _call(ws.notify, text, level)
+
+
+@mcp.tool()
+async def queue_add(kind: str, spec: dict | None = None, needs: list[str] | None = None,
+                    weight: Literal["heavy", "light"] = "heavy", note: str = "") -> dict:
+    """Put a job on the coordinator's shared queue (all machines). kind names the work (build, run_game, merge, test,
+    ...); spec carries its arguments (lane, branch, features: no paths, replays or player data, they are stripped);
+    needs lists capabilities a machine must have (windows, linux, iso); weight heavy|light. Needs a coordinator."""
+    return await _call(ws.queue_add, kind, spec, needs, weight, note)
+
+
+@mcp.tool()
+async def queue_claim(weight: Literal["heavy", "light"] | None = None) -> dict:
+    """Claim the oldest queued job this machine can run (its capabilities, free heavy/light capacity). Atomic: exactly
+    one machine gets a job. Returns {"job": null} when nothing fits. Report with queue_update."""
+    return await _call(ws.queue_claim, weight)
+
+
+@mcp.tool()
+async def queue_update(job_id: int, state: Literal["progress", "finish", "fail"], note: str = "",
+                       result: dict | None = None) -> dict:
+    """Report on a job this machine claimed: progress (a short note), finish or fail (with a small result dict).
+    A claimed job whose machine stops sending heartbeats goes back on the queue."""
+    return await _call(ws.queue_update, job_id, state, note, result)
+
+
+@mcp.tool()
+async def queue_status(state: Literal["queued", "claimed", "done", "failed"] | None = None, limit: int = 50) -> dict:
+    """The shared queue: jobs by state, who claimed what, progress notes. Also how many mirror updates this machine
+    still holds for the coordinator (outbox_pending)."""
+    return await _call(ws.queue_status, state, limit)
+
+
+@mcp.tool()
+async def machines() -> dict:
+    """The machines the coordinator knows: last heartbeat, load, free disk, running jobs, capacity, capabilities,
+    and the merge lock holder."""
+    return await _call(ws.machines)
 
 
 if __name__ == "__main__":

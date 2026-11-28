@@ -1,0 +1,23 @@
+# gdws on the laptop: copy to ~/.config/gdws/config.toml (INSTALL-laptop.md).
+[gdws]
+platform     = "linux"
+machine      = "laptop"
+root         = "~/gdws-work"            # gdws state (scratch/gdws), its lock dir (scratch) and lane worktrees
+game_repo    = "~/melee_rust"           # the game checkout (origin = GurekamDhillon/melee, the desktop's `pub`)
+worktrees    = "~/gdws-work/worktrees"
+agents_dir   = "~/gdws-build/agents"    # private cargo target + fixed exe per lane, on /home (/ is small)
+replays      = "~/melee_replays"        # never deleted by the janitor
+drives       = ["/home", "/"]           # mount points disk() reports
+lock         = "native"                 # gdws's own slot lock (no scratch/buildlock.sh here)
+build_slots  = 3                        # up to 3 heavy jobs (laptop-build-farm)
+light_slots  = 2
+jobs         = 12                       # cargo -j
+max_games    = 3
+owner_play   = false                    # the owner plays on the desktop
+default_base = "origin/rust-port"
+merge_remote = "origin"
+capabilities = ["linux"]
+
+# The coordinator (only after the VPS deploy is approved and done; until then leave these commented out):
+# coordinator_url      = "https://gdws.<your domain>"
+# coordinator_key_file = "~/.config/gdws/coordinator.key"   # chmod 600; the key itself never goes in this file

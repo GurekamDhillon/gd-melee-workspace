@@ -144,6 +144,13 @@ def protected_reason(path: Path, cfg: Config) -> str | None:
     Only paths inside the workspace root or inside Claude's temp dir are deletable at all; the roots themselves,
     the protected trees and every ancestor of a protected tree are not.
     """
+    for d, why in ((cfg.replays, "replays dir"), (cfg.game_repo, "the game checkout"), (cfg.state, "gdws state"),
+                   (cfg.worktrees, "the worktrees root")):
+        rp = _rel_parts(path, d)
+        if rp is not None and (d != cfg.worktrees or len(rp) <= 1):
+            return f"protected tree ({why})"
+        if rp is None and _rel_parts(d, path) is not None:
+            return f"contains a protected tree ({why})"
     parts = _rel_parts(path, cfg.root)
     if parts is not None:
         if not parts:
@@ -160,6 +167,15 @@ def protected_reason(path: Path, cfg: Config) -> str | None:
             return "a worktree root (only lane_close removes worktrees)"
         return None
     tparts = _rel_parts(path, cfg.temp_claude)
+    aparts = _rel_parts(path, cfg.agents_dir) if cfg.agents_root else None
+    if aparts is not None and tparts is None:       # a private target root outside the workspace (the laptop)
+        if not aparts:
+            return "the agents root"
+        for p in aparts:
+            r = name_protected(p)
+            if r:
+                return r
+        return None
     if tparts is not None:
         if len(tparts) < 2:
             return "Claude temp root or project dir (only session dirs are deletable)"
@@ -184,10 +200,50 @@ def sanitize(text: str, max_len: int = 180) -> str:
     t = _WINPATH.sub("<path>", t)
     t = _CODE.sub("<code>", t)
     t = _MENTION.sub("", t)
-    user = os.environ.get("USERNAME") or os.environ.get("USER")
-    for name in {user, "Gurek"} - {None, ""}:
-        t = re.sub(re.escape(name), "<user>", t, flags=re.I)
+    for name in _user_names():
+        t = re.sub(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", "<user>", t, flags=re.I)
     t = t.strip()
     if len(t) > max_len:
         t = t[: max_len - 3].rstrip() + "..."
     return t or "(empty)"
+
+
+def _user_names() -> set[str]:
+    """Account names to strip. Names under 3 letters (the laptop's `gd`) would eat ordinary words and are left out;
+    their home paths are still removed as paths."""
+    names = {os.environ.get("USERNAME"), os.environ.get("USER"), "Gurek"}
+    return {n for n in names if n and len(n) >= 3}
+
+
+# ---------------------------------------------------------------- scrub (everything sent to the coordinator)
+
+# an absolute path: a drive letter, a UNC share, ~/, or a POSIX path under a top-level dir that holds user data
+_ANYPATH = re.compile(r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\|(?<!\S)~[\\/]|(?<![A-Za-z0-9._-])/(?:home|Users|root|mnt|media|run|tmp|var|opt|srv|data|[a-z])(?=[\\/]))\S*")
+_DATAFILE = re.compile(r"\S+\.(?:slp|slpz|iso|gcm|ciso|gcz|rvz|wbfs|wia|nkit|dol|tgc)\b", re.I)
+
+
+def scrub_text(text: str, max_len: int = 500) -> str:
+    """No paths (user names live in them), no player tags/codes, no replay or disc file names, no pings."""
+    t = " ".join(str(text).split())
+    t = _DATAFILE.sub("<file>", t)
+    t = _ANYPATH.sub("<path>", t)
+    t = _CODE.sub("<code>", t)
+    t = _MENTION.sub("", t)
+    for name in _user_names():
+        t = re.sub(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", "<user>", t, flags=re.I)
+    return t[:max_len]
+
+
+def scrub(value, depth: int = 0):
+    """Apply scrub_text to every string (keys included) in a JSON-able value; drop what nests too deep."""
+    if depth > 6:
+        return None
+    if isinstance(value, str):
+        return scrub_text(value)
+    if isinstance(value, dict):
+        return {scrub_text(str(k), 64): scrub(v, depth + 1) for k, v in list(value.items())[:64]}
+    if isinstance(value, (list, tuple)):
+        return [scrub(v, depth + 1) for v in list(value)[:64]]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return scrub_text(str(value))

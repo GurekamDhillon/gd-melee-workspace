@@ -13,9 +13,36 @@ tools/gdws-mcp/
   server.py     the MCP server (stdio)
   cli.py        the same tools from a shell:  python tools/gdws-mcp/cli.py disk
   watcher.py    appends events (game exited, disk low, upstream news, lane processes ending)
-  gdws/         rules.py (pure rule logic), core.py (the tools), procs.py, store.py, discord.py, config.py
+  gdws/         rules.py (pure rule logic), core.py (the tools), procs.py, store.py, discord.py, config.py,
+                buildlock.py (the portable slot lock), coord.py (the coordinator client)
+  coordinator/  the shared coordinator for several machines (coordinator.py, its unit, DEPLOY.md)
+  deploy/linux/ the laptop's systemd --user watcher units, its config, INSTALL-laptop.md
   tests/        pytest against a fake root: python -m pytest tools/gdws-mcp/tests -q
 ```
+
+## Machines
+
+gdws runs on each machine with its own config. The desktop (Windows) needs none: the defaults are its layout. The
+laptop (Linux) reads `~/.config/gdws/config.toml` (`deploy/linux/config.laptop.toml`; install steps in
+`deploy/linux/INSTALL-laptop.md`). `gdws/config.py` lists every key and its `GDWS_*` env override.
+
+| | desktop (Windows) | laptop (Linux) |
+|---|---|---|
+| game checkout | `<root>/melee` | `~/melee_rust` (`game_repo`) |
+| lane build output | `<root>/_build/agents/<lane>` | `~/gdws-build/agents/<lane>` (`agents_dir`) |
+| exe | `bin/melee.exe` | `bin/melee` |
+| build lock | `scratch/buildlock.sh` | gdws's own slot lock (`gdws/buildlock.py`, `lock = "native"`) |
+| below-normal priority | `BELOW_NORMAL_PRIORITY_CLASS` | `nice 10` |
+| `disk()` | drives `C: D: E:` | mount points `/home /` |
+| owner play | on | off (`owner_play = true` opts a machine in) |
+| merge remote | `pub` | `origin` (the same GitHub repo) |
+| watcher schedule | Task Scheduler | `systemd --user` timer, every 5 minutes |
+
+The native lock has the same layout and semantics as `buildlock.sh`: `.cargo-build.lock[.N]` heavy slots (N =
+`build_slots`, slots 2+ only with 8 GB free), `.cargo-build.lock.L1..` light slots (4 GB free), one heavy slot
+per lane (`genoboss` and `genoboss-b` share), and release by the owner only. It also recovers stale slots: a holder
+pid that is gone, a holder older than 12 hours, or a slot dir left without an owner file. The tests inject the
+platform (`Config(platform="linux")`), so the Linux paths are tested on Windows too.
 
 The state lives in `scratch/gdws/`, which git ignores: `lanes.json` (the registry), `events.jsonl` (append-only),
 `owner-play.json`, `watch-state.json`, `gdws.log`. Each lane's build output goes in `_build/agents/<lane>/`: `target/`
@@ -125,6 +152,28 @@ it returns the last 50. Event kinds:
 `@everyone`/`@here` are removed, the line is capped at 180 characters, and `allowed_mentions` is empty. Until
 `scratch/.env-discord` exists, it does nothing and logs `discord not configured` to `scratch/gdws/gdws.log`.
 
+### With a coordinator: `queue_add`, `queue_claim`, `queue_update`, `queue_status`, `machines`
+When `coordinator_url` and a key are configured, the machines share one queue, one merge lock, one lane registry
+and one event stream (`coordinator/`). Then:
+- `lane_open` and `lane_close` also update the shared registry. A lane name that's open on another machine is
+  refused there.
+- `merge` takes the coordinator's merge lock first (TTL 1 h) and releases it afterwards. **It fails closed**: no
+  lock, no merge, whether the coordinator can't be reached or another machine holds the lock.
+- Every event also goes to the coordinator, as text with paths and tags stripped. Local `data` stays local.
+- `notify` goes through the coordinator, which holds the Discord settings. The machines need no Discord secret.
+- If the coordinator can't be reached, local work goes on. Mirror updates wait in `scratch/gdws/coord-outbox.jsonl`
+  and are sent in order on the next contact (the watcher's heartbeat on every pass).
+- `queue_add(kind, spec, needs, weight)` enqueues a job.
+- `queue_claim()` takes the oldest job this machine can run. That depends on the capabilities the admin gave the
+  machine (`windows`, `iso`, `linux`) and its free heavy/light capacity. It never takes one while the owner plays.
+- `queue_update(job_id, progress|finish|fail)` reports on a claimed job. If its machine sends no heartbeat for 15
+  minutes, the job goes back on the queue. After 3 tries it fails.
+- `machines()` lists each machine's last heartbeat, load, free disk, running jobs and capacity, and who holds the
+  merge lock.
+
+Nothing sent to the coordinator may carry player data, replays, disc data or paths with user names. The client
+scrubs everything before it sends, and the server scrubs again.
+
 ## The watcher
 
 `watcher.py` does one pass at a time. Each pass checks for:
@@ -142,6 +191,8 @@ It runs in one of three ways:
   schtasks /Create /TN "GD Melee - gdws watcher" /SC MINUTE /MO 5 /F /TR "\"C:\Users\<you>\AppData\Local\Programs\Python\Python311\pythonw.exe\" \"E:\Projects\Melee Workspace\tools\gdws-mcp\watcher.py\" --once"
   ```
 - **By hand**: `python tools/gdws-mcp/watcher.py --once`.
+- **On the laptop**: `deploy/linux/gdws-watcher.timer` runs a `--once` pass every 5 minutes as a `systemd --user`
+  unit (INSTALL-laptop.md).
 
 ### How a Claude session wakes up on events
 While lanes run, poll every 20 to 30 minutes and keep the last `next`:
@@ -171,7 +222,8 @@ Or add this to a project `.mcp.json` in the workspace root:
 ```
 
 Environment overrides: `GDWS_ROOT`, `GDWS_TEMP_CLAUDE`, `GDWS_BASH` (Git Bash, never WSL's `System32\bash`),
-`GDWS_MAX_GAMES`, `GDWS_DRIVES`, `GDWS_LIVE_SESSIONS`. Check that it's up with `claude mcp list`, or from a shell with
+`GDWS_MAX_GAMES`, `GDWS_DRIVES`, `GDWS_LIVE_SESSIONS`, and the rest listed in `gdws/config.py` (each also has a
+`config.toml` key). Check that it's up with `claude mcp list`, or from a shell with
 `python tools/gdws-mcp/cli.py disk`.
 
 ## Discord setup (owner, once)
@@ -209,4 +261,16 @@ check that:
 - `merge` refuses non-fast-forward and WIP branches and stops when a check fails;
 - the push command never forces;
 - the watcher posts each event once;
-- `notify` does nothing when unconfigured and sanitizes when configured.
+- `notify` does nothing when unconfigured and sanitizes when configured;
+- on a simulated Linux machine (`test_linux.py`):
+  - the config file and env layering, and `melee` without `.exe`;
+  - the native lock: its slots, lane sharing, memory gate and stale recovery;
+  - mount points in `disk()`, nice instead of a priority class, and owner play off unless opted in;
+  - the janitor on the laptop's layout;
+- the coordinator, in-process on 127.0.0.1 with throwaway keys (`test_coordinator.py`):
+  - auth refusal (missing, wrong, revoked and rotated keys), keys stored hashed, the rate limits and the body cap;
+  - claim races (two clients, exactly one wins), and capability and capacity matching;
+  - requeue on heartbeat timeout, and the merge lock's TTL expiry and races;
+  - the stripping of tags (`ABCD#123`), user paths and replay/disc names;
+- gdws against it (`test_client.py`): the mirroring, the outbox while it's down and the in-order flush, the merge
+  lock failing closed, and the queue tools across two machines.

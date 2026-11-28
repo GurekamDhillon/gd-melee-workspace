@@ -81,8 +81,9 @@ class Registry:
 class EventLog:
     """events.jsonl, append-only. A line's 1-based index is its seq; `since` takes a seq or an ISO time."""
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, on_append=None):
         self.cfg = cfg
+        self.on_append = on_append      # e.g. the coordinator mirror; called after the local write
 
     def append(self, kind: str, text: str, level: str = "info", **data) -> dict:
         ev = {"ts": now_iso(), "kind": kind, "level": level, "text": text}
@@ -93,6 +94,8 @@ class EventLog:
             self.cfg.events_file.parent.mkdir(parents=True, exist_ok=True)
             with open(self.cfg.events_file, "a", encoding="utf-8") as f:
                 f.write(line)
+        if self.on_append:
+            self.on_append(ev)
         return ev
 
     def read(self, since=None, limit: int = 200) -> dict:

@@ -5,12 +5,14 @@ Refusals raise Refused (the server turns it into a tool error with the reason); 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
 from datetime import datetime
 from pathlib import Path
 
+from . import coord as coordmod
 from . import discord, rules
 from .config import Config, check_lane
 from .procs import Procs, git, newest_mtime, python_exe, remove_tree, tree_size, walk_no_links
@@ -42,17 +44,23 @@ def _tail(path: Path, n: int = 30) -> str:
 
 
 class Workspace:
-    def __init__(self, cfg: Config, procs: Procs | None = None, disk_usage=shutil.disk_usage):
+    def __init__(self, cfg: Config, procs: Procs | None = None, disk_usage=shutil.disk_usage,
+                 coord: "coordmod.CoordClient | None | bool" = True):
         self.cfg = cfg
-        self.procs = procs or Procs()
+        self.procs = procs or Procs(cfg.platform)
         self.reg = Registry(cfg)
-        self.ev = EventLog(cfg)
+        # coord=True: from the config (None when no coordinator_url); a client or None to inject one in tests
+        self.coord = coordmod.from_config(cfg) if coord is True else (coord or None)
+        self.ev = EventLog(cfg, on_append=self._mirror_event if self.coord else None)
         self.disk_usage = disk_usage
 
     # ------------------------------------------------------------ shared checks
 
     def owner_playing(self) -> str | None:
-        """Why the machine belongs to the owner right now (owner-play-quiet-machine), or None."""
+        """Why the machine belongs to the owner right now (owner-play-quiet-machine), or None.
+        Only on machines where the owner plays (owner_play; on by default on Windows only)."""
+        if not self.cfg.owner_play_enabled:
+            return None
         st = read_json(self.cfg.owner_file, {})
         if st.get("active") and self.procs.image_running(st.get("exe", "")):
             return f"the owner is playing ({st.get('exe')}, since {st.get('started')})"
@@ -65,7 +73,13 @@ class Workspace:
         return None
 
     def _free_gb(self, path: Path) -> float:
-        anchor = Path(path).anchor or str(path)
+        if self.cfg.windows:
+            anchor = Path(path).anchor or str(path)
+        else:   # the filesystem the path is on: its nearest existing ancestor
+            p = Path(path)
+            while not p.exists() and p.parent != p:
+                p = p.parent
+            anchor = str(p)
         return self.disk_usage(anchor).free / GB
 
     def _disk_guard(self) -> None:
@@ -82,6 +96,12 @@ class Workspace:
         return lane
 
     def _buildlock(self, owner: str, cmd: list[str], light: bool = False) -> list[str]:
+        """Wrap cmd in the machine's build lock: scratch/buildlock.sh on the desktop, gdws's own slot lock elsewhere."""
+        if self.cfg.lock_mode == "native":
+            script = Path(__file__).resolve().parent / "buildlock.py"
+            return [self.cfg.python or python_exe(), str(script), "--dir", str(self.cfg.lock_dir),
+                    "--slots", str(self.cfg.build_slots), "--light-slots", str(self.cfg.light_slots),
+                    "run", *(["--light"] if light else []), owner, *cmd]
         if not self.cfg.buildlock.exists():
             raise Refused(f"buildlock.sh missing at {self.cfg.buildlock}")
         return [self.cfg.bash, str(self.cfg.buildlock).replace("\\", "/"), "run", *(["--light"] if light else []), owner, *cmd]
@@ -147,9 +167,7 @@ class Workspace:
         t0 = time.time()
         rc = self.procs.run(self._buildlock(lane, cargo), cwd=wt / "rust" if (wt / "rust").is_dir() else wt,
                             env=env, log=logp)
-        exe = target / profile / "melee.exe"
-        if not exe.exists() and (target / profile / "melee").exists():
-            exe = target / profile / "melee"
+        exe = target / profile / self.cfg.exe_name()
         res = {"ok": False, "lane": lane, "kind": kind, "profile": profile, "features": feats, "rc": rc,
                "log": str(logp), "seconds": round(time.time() - t0)}
         if rc != 0 or not exe.exists():
@@ -227,6 +245,9 @@ class Workspace:
                     "owner_playing": self.owner_playing(), "locks": self._lock_holders()}
         if action != "start":
             raise ValueError("action must be 'start' or 'status'")
+        if not self.cfg.owner_play_enabled:
+            raise Refused(f"owner play is off on this machine ({self.cfg.machine}, {self.cfg.platform}): the owner "
+                          "plays on the desktop. A machine opts in with owner_play = true in its gdws config")
         if not launcher:
             raise ValueError("launcher is required for start")
         lp = Path(launcher)
@@ -251,6 +272,8 @@ class Workspace:
         return {"ok": True, "state": st, "heavy_work_running_before": busy}
 
     def check_owner_exit(self) -> dict | None:
+        if not self.cfg.owner_play_enabled:
+            return None
         st = read_json(self.cfg.owner_file, {})
         if not st.get("active") or self.procs.image_running(st.get("exe", "")):
             return None
@@ -279,8 +302,9 @@ class Workspace:
                 p["alive"] = (not p.get("done")) and self.procs.pid_alive(p.get("pid"))
         return data
 
-    def lane_open(self, name: str, branch: str | None = None, base: str = "pub/rust-port") -> dict:
+    def lane_open(self, name: str, branch: str | None = None, base: str | None = None) -> dict:
         check_lane(name)
+        base = base or self.cfg.default_base
         cur = self.reg.get(name)
         if cur and cur.get("status") == "open":
             return {"lane": cur, "note": "already open"}
@@ -308,7 +332,10 @@ class Workspace:
         with self.reg.edit() as data:
             data["lanes"][name] = lane
         self.ev.append("lane opened", f"lane {name} opened on {branch}", lane=name)
-        return {"lane": lane}
+        out = {"lane": lane}
+        if self.coord:
+            out["coordinator"] = self._mirror_lane(name, branch, "open")
+        return out
 
     def lane_close(self, name: str) -> dict:
         """agent-disk-hygiene: delete the lane's build output; remove the worktree only if clean and pushed."""
@@ -354,8 +381,11 @@ class Workspace:
             ln = data["lanes"][name]
             ln.update(status="closed", closed=now_iso(), freed_bytes=freed)
         self.ev.append("lane closed", f"lane {name} closed, {freed / GB:.1f} GB freed", lane=name)
-        return {"lane": name, "freed_bytes": freed, "freed_gb": round(freed / GB, 2), "deleted": removed,
-                "worktree": worktree}
+        out = {"lane": name, "freed_bytes": freed, "freed_gb": round(freed / GB, 2), "deleted": removed,
+               "worktree": worktree}
+        if self.coord:
+            out["coordinator"] = self._mirror_lane(name, lane.get("branch") or "", "closed")
+        return out
 
     # ------------------------------------------------------------ 5. disk + janitor
 
@@ -363,7 +393,10 @@ class Workspace:
         out, low = {}, []
         for d in self.cfg.drives:
             try:
-                u = self.disk_usage(d if d.endswith(("\\", "/")) else d + "\\")
+                if self.cfg.windows:
+                    u = self.disk_usage(d if d.endswith(("\\", "/")) else d + "\\")
+                else:   # mount points (/home, /)
+                    u = self.disk_usage(d)
             except (FileNotFoundError, OSError):
                 continue
             out[d] = {"free_gb": round(u.free / GB, 1), "total_gb": round(u.total / GB, 1)}
@@ -456,6 +489,29 @@ class Workspace:
         self._disk_guard()
         if not wait:
             return self._background(lane, "merge", {"lane": lane, "dry_run": dry_run})
+        if dry_run or not self.coord:
+            return self._merge(lane, ln, dry_run)
+        # several machines merge into one rust-port: take the coordinator's merge lock first. Fail closed.
+        try:
+            got = self.coord.call("POST", "/v1/merge-lock/acquire", {"lane": lane, "ttl_s": 3600})
+        except coordmod.CoordError as e:
+            raise Refused(f"no merge without the coordinator's merge lock ({e}); a coordinator is configured, so "
+                          "merges fail closed. Try again when it is reachable") from None
+        if not got.get("ok"):
+            h = got.get("holder") or {}
+            raise Refused(f"the merge lock is held by {h.get('machine')} for lane {h.get('lane')} until "
+                          f"{h.get('expires')}; wait for its 'lane merged' event")
+        try:
+            return self._merge(lane, ln, dry_run)
+        finally:
+            try:
+                self.coord.call("POST", "/v1/merge-lock/release", {"lane": lane})
+            except coordmod.CoordError as e:
+                log(self.cfg, f"merge lock release failed ({e}); it expires by its TTL")
+
+    def _merge(self, lane: str, ln: dict, dry_run: bool) -> dict:
+        remote = self.cfg.merge_remote
+        upstream = f"{remote}/rust-port"
         wt = Path(ln["worktree"])
         logp = self.cfg.lane_dir(lane) / "logs" / f"merge-{_ts()}.log"
         steps: list[dict] = []
@@ -468,11 +524,11 @@ class Workspace:
             self.ev.append("lane finished", f"lane {lane}: merge stopped at {step}", "error", lane=lane)
             return res
 
-        r = git(wt, "fetch", "-q", "pub", "rust-port", timeout=600)
+        r = git(wt, "fetch", "-q", remote, "rust-port", timeout=600)
         if r.returncode != 0:
             return fail("fetch", r.stderr.strip())
-        if git(wt, "merge-base", "--is-ancestor", "pub/rust-port", "HEAD").returncode != 0:
-            return fail("fast-forward", "pub/rust-port is not in this branch: `git merge pub/rust-port` in the lane "
+        if git(wt, "merge-base", "--is-ancestor", upstream, "HEAD").returncode != 0:
+            return fail("fast-forward", f"{upstream} is not in this branch: `git merge {upstream}` in the lane "
                                         "(a merge, never a rebase), re-run the checks, then merge(lane) again")
         steps.append({"step": "fast-forward", "ok": True})
         env = {"CARGO_TARGET_DIR": str(self.cfg.lane_target(lane)), "ALLOW_SHARED_TARGET": "1",
@@ -491,21 +547,21 @@ class Workspace:
             res["tail"] = _tail(logp)
             return fail("gate", f"RELEASE=1 gate.sh rc={rc}")
         steps.append({"step": "gate", "ok": True})
-        wip = [l for l in git(wt, "log", "--format=%h %s", "pub/rust-port..HEAD").stdout.splitlines() if WIP_RE.search(l)]
+        wip = [l for l in git(wt, "log", "--format=%h %s", f"{upstream}..HEAD").stdout.splitlines() if WIP_RE.search(l)]
         if wip:
             return fail("wip", "commits marked not merge-ready: " + "; ".join(wip[:5]))
         steps.append({"step": "wip", "ok": True})
-        hexlines = [l for l in git(wt, "diff", "pub/rust-port...HEAD").stdout.splitlines()
+        hexlines = [l for l in git(wt, "diff", f"{upstream}...HEAD").stdout.splitlines()
                     if l.startswith("+") and not l.startswith("+++") and "0x" in l]
         steps.append({"step": "hex diff review", "ok": True, "detail": f"{len(hexlines)} added line(s) with 0x",
                       "lines": hexlines[:20]})
-        ahead = git(wt, "rev-list", "--count", "pub/rust-port..HEAD").stdout.strip()
+        ahead = git(wt, "rev-list", "--count", f"{upstream}..HEAD").stdout.strip()
         res["ahead"] = int(ahead or 0)
         if dry_run:
             res.update(ok=True, note="dry run: checks passed, nothing pushed")
             self._set_report(lane, {"tool": "merge", "at": now_iso(), "ok": True, "dry_run": True})
             return res
-        push = merge_push_command()
+        push = merge_push_command(remote)
         r = git(wt, *push, timeout=600)
         if r.returncode != 0:
             return fail("push", (r.stderr.strip() or r.stdout.strip())[-500:])
@@ -522,10 +578,109 @@ class Workspace:
         return self.ev.read(since, limit)
 
     def notify(self, text: str, level: str = "info") -> dict:
+        if self.coord:      # the coordinator holds the Discord settings; this machine needs no Discord secret
+            body = {"text": rules.sanitize(text), "level": level if level in discord.LEVELS else "info"}
+            r = self.coord.mirror("POST", "/v1/notify", body)
+            r["via"] = "coordinator"
+            r["text"] = body["text"]
+            if not r.get("sent"):
+                log(self.cfg, f"notify via coordinator not sent ({r.get('reason') or r.get('rejected')}): {body['text']}")
+            return r
         r = discord.post(self.cfg, text, level)
         if not r["sent"]:
             log(self.cfg, f"notify not sent ({r.get('reason')}): {r['text']}")
         return r
+
+    # ------------------------------------------------------------ 8. coordinator (shared queue, machines)
+
+    def _need_coord(self):
+        if not self.coord:
+            raise Refused("no coordinator configured on this machine (coordinator_url + key in the gdws config); "
+                          "the shared queue needs one")
+        return self.coord
+
+    def _mirror_event(self, ev: dict) -> None:
+        """EventLog hook: every local event also goes to the coordinator (or its outbox). Text only, scrubbed;
+        the local `data` (paths, exe names, upstream lines) stays local except the lane name."""
+        body = {"kind": ev["kind"], "level": ev.get("level", "info"), "text": rules.sanitize(ev.get("text", ""), 300),
+                "ts": ev.get("ts")}
+        lane = (ev.get("data") or {}).get("lane")
+        if isinstance(lane, str):
+            body["data"] = {"lane": lane}
+        try:
+            self.coord.mirror("POST", "/v1/events", body)
+        except Exception as e:  # noqa: BLE001 - a mirror never breaks local work
+            log(self.cfg, f"event mirror failed: {type(e).__name__}")
+
+    def _mirror_lane(self, name: str, branch: str, status: str) -> dict:
+        return self.coord.mirror("POST", "/v1/lanes", {"name": name, "branch": branch, "status": status})
+
+    def heartbeat(self) -> dict:
+        """Tell the coordinator this machine is alive: load, free disk, running jobs, capacity."""
+        c = self._need_coord()
+        load1 = _load1()
+        running = sum(1 for ln in self.reg.load()["lanes"].values() for p in ln.get("processes", [])
+                      if not p.get("done") and self.procs.pid_alive(p.get("pid")))
+        body = {"load": load1, "free_gb": round(self._free_gb(self.cfg.agents_dir), 1), "running_jobs": running,
+                "capacity": {"heavy": self.cfg.build_slots if self.cfg.lock_mode == "native" else 1,
+                             "light": self.cfg.light_slots},
+                "caps": self.cfg.capabilities, "platform": self.cfg.platform,
+                "owner_playing": bool(self.owner_playing())}
+        try:
+            c.flush()
+            return c.call("POST", "/v1/heartbeat", body)
+        except coordmod.CoordError as e:
+            return {"ok": False, "error": str(e), "pending": c.pending()}
+
+    def queue_add(self, kind: str, spec: dict | None = None, needs: list[str] | None = None,
+                  weight: str = "heavy", note: str = "") -> dict:
+        """Put a job on the shared queue. needs: capabilities a machine must have (windows, linux, iso, ...)."""
+        c = self._need_coord()
+        try:
+            return c.call("POST", "/v1/jobs", {"kind": kind, "spec": spec or {}, "needs": needs or [],
+                                              "weight": weight, "note": note})
+        except coordmod.CoordError as e:
+            raise Refused(f"queue_add failed: {e}") from None
+
+    def queue_claim(self, weight: str | None = None) -> dict:
+        """Claim the oldest queued job this machine can run (by capability and free capacity). Atomic: two machines
+        never get the same job."""
+        c = self._need_coord()
+        if self.owner_playing():
+            return {"job": None, "reason": "the owner is playing on this machine"}
+        self.heartbeat()
+        try:
+            return c.call("POST", "/v1/jobs/claim", {"weight": weight} if weight else {})
+        except coordmod.CoordError as e:
+            raise Refused(f"queue_claim failed: {e}") from None
+
+    def queue_update(self, job_id: int, state: str, note: str = "", result: dict | None = None) -> dict:
+        """Report on a claimed job: state progress|finish|fail."""
+        c = self._need_coord()
+        if state not in ("progress", "finish", "fail"):
+            raise ValueError("state must be progress, finish or fail")
+        try:
+            return c.call("POST", f"/v1/jobs/{int(job_id)}/{state}", {"note": note, "result": result or {}})
+        except coordmod.CoordError as e:
+            raise Refused(f"queue_update failed: {e}") from None
+
+    def queue_status(self, state: str | None = None, limit: int = 50) -> dict:
+        c = self._need_coord()
+        try:
+            out = c.call("GET", "/v1/jobs", query={"state": state, "limit": limit})
+        except coordmod.CoordError as e:
+            raise Refused(f"queue_status failed: {e}") from None
+        out["outbox_pending"] = c.pending()
+        return out
+
+    def machines(self) -> dict:
+        c = self._need_coord()
+        try:
+            out = c.call("GET", "/v1/machines")
+        except coordmod.CoordError as e:
+            return {"ok": False, "error": str(e), "outbox_pending": c.pending()}
+        out["self"] = self.cfg.machine
+        return out
 
     # ------------------------------------------------------------ watcher
 
@@ -582,6 +737,11 @@ class Workspace:
                         txt = f"lane {name}: {p.get('kind')} job ended without a report"
                         out.append(self.ev.append("lane finished", txt, "error", lane=name, pid=p.get("pid")))
                         self.notify(txt, "error")
+        if self.coord:      # keep this machine alive in the coordinator and send what the outbox holds
+            try:
+                self.heartbeat()
+            except Exception as e:  # noqa: BLE001 - the watcher keeps watching
+                log(self.cfg, f"heartbeat failed: {type(e).__name__}")
         return out
 
     def busy(self) -> bool:
@@ -594,9 +754,25 @@ class Workspace:
         return False
 
 
-def merge_push_command() -> list[str]:
-    """The only push merge() makes: fast-forward to pub rust-port. Never a force push, never a '+' refspec."""
-    cmd = ["push", "pub", "HEAD:refs/heads/rust-port"]
+def _load1() -> float:
+    """1-minute load average (Linux), or busy CPUs as a stand-in on Windows."""
+    if hasattr(os, "getloadavg"):
+        try:
+            return round(os.getloadavg()[0], 2)
+        except OSError:
+            pass
+    try:
+        import psutil
+        return round(psutil.cpu_percent(interval=None) / 100 * (psutil.cpu_count() or 1), 2)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def merge_push_command(remote: str = "pub") -> list[str]:
+    """The only push merge() makes: fast-forward to <remote> rust-port. Never a force push, never a '+' refspec."""
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$", remote):
+        raise ValueError(f"bad remote name {remote!r}")
+    cmd = ["push", remote, "HEAD:refs/heads/rust-port"]
     assert not any(a.startswith("+") or a.startswith("--force") or a == "-f" for a in cmd)
     return cmd
 

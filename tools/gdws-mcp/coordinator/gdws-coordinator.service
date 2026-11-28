@@ -1,0 +1,36 @@
+# gdws coordinator (system unit, on the VPS). Listens on 127.0.0.1:8765 only; the TLS proxy in front of it
+# (Caddy or the existing nginx) is the only thing that faces the internet. See DEPLOY.md.
+[Unit]
+Description=gdws coordinator (shared job queue, merge lock, lanes, events)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=gdws-coord
+Group=gdws-coord
+ExecStart=/usr/bin/python3 /opt/gdws-coordinator/coordinator.py --db /var/lib/gdws-coordinator/coord.db serve --bind 127.0.0.1 --port 8765 --trust-proxy
+# DISCORD_WEBHOOK_URL=... (or DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID); root-owned, mode 600
+EnvironmentFile=-/etc/gdws-coordinator/discord.env
+Restart=on-failure
+RestartSec=3
+UMask=0077
+StateDirectory=gdws-coordinator
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
