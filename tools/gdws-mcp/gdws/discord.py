@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 
@@ -61,3 +62,38 @@ def post(cfg: Config, text: str, level: str = "info", opener=urllib.request.urlo
         return {"sent": False, "reason": f"discord HTTP {e.code}", "text": line}
     except (urllib.error.URLError, OSError) as e:
         return {"sent": False, "reason": f"discord unreachable: {type(e).__name__}", "text": line}
+
+
+def owner_messages(cfg: Config, after: str | None, opener=urllib.request.urlopen) -> tuple[list[dict], str | None]:
+    """The owner's new messages in the alert channel, oldest first, after message id `after`.
+
+    Only DISCORD_OWNER_ID's messages count; everyone else's are ignored. The text is empty unless the bot has the
+    Message Content intent or the owner @mentions the bot (Discord hides message text from bots otherwise), so an
+    empty message is reported with `hidden: True`. Returns (messages, newest id seen) for the caller to save.
+    On the first call (no `after`), nothing is returned: only messages after the listener starts count."""
+    creds = configured(cfg)
+    owner = read_env(cfg.env_discord).get("DISCORD_OWNER_ID", "")
+    if not creds or not owner.isdigit():
+        return [], after
+    tok, chan = creds
+    q = f"?limit=50&after={after}" if after else "?limit=1"
+    req = urllib.request.Request(f"{API}/channels/{chan}/messages{q}", headers={
+        "Authorization": f"Bot {tok}", "User-Agent": "DiscordBot (https://github.com, 0.1) gdws-mcp"})
+    try:
+        with opener(req, timeout=10) as r:
+            msgs = json.loads(r.read())
+    except (urllib.error.URLError, OSError, ValueError):
+        return [], after
+    if not msgs:
+        return [], after
+    newest = max(msgs, key=lambda m: int(m["id"]))["id"]
+    if not after:
+        return [], newest
+    out = []
+    for m in sorted(msgs, key=lambda m: int(m["id"])):
+        if m.get("author", {}).get("id") != owner:
+            continue
+        text = re.sub(r"<@!?\d+>", "", m.get("content") or "").strip()
+        ref = (m.get("message_reference") or {}).get("message_id")
+        out.append({"id": m["id"], "text": text, "hidden": not text, "reply_to": ref})
+    return out, newest

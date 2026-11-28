@@ -598,3 +598,31 @@ def test_discord_action_pings_only_the_owner(tmp_path):
     assert a["content"].startswith("<@42> ") and a["allowed_mentions"] == {"parse": [], "users": ["42"]}
     assert "@everyone" not in a["content"]
     assert "<@" not in i["content"] and i["allowed_mentions"] == {"parse": []}
+
+
+def test_owner_messages_only_owner_after_start(tmp_path):
+    import json as _json
+    from types import SimpleNamespace
+    from gdws import discord as dc
+    envf = tmp_path / ".env-discord"
+    envf.write_text("DISCORD_BOT_TOKEN=t\nDISCORD_CHANNEL_ID=123\nDISCORD_OWNER_ID=42\n")
+    cfg = SimpleNamespace(env_discord=envf)
+    pages = [[{"id": "100", "author": {"id": "9"}, "content": "x"}],
+             [{"id": "102", "author": {"id": "42"}, "content": "<@777> yes do it", "message_reference": {"message_id": "101"}},
+              {"id": "101", "author": {"id": "9"}, "content": "bot alert"},
+              {"id": "103", "author": {"id": "42"}, "content": ""}]]
+
+    class R:
+        def __init__(self, b): self.b = b
+        def read(self): return _json.dumps(self.b).encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def opener(req, timeout=10):
+        return R(pages.pop(0))
+    first, newest = dc.owner_messages(cfg, None, opener=opener)
+    assert first == [] and newest == "100"           # nothing before the listener started counts
+    msgs, newest = dc.owner_messages(cfg, newest, opener=opener)
+    assert newest == "103" and [m["id"] for m in msgs] == ["102", "103"]
+    assert msgs[0]["text"] == "yes do it" and msgs[0]["reply_to"] == "101" and not msgs[0]["hidden"]
+    assert msgs[1]["hidden"]
