@@ -6,7 +6,7 @@ swapping each other's exes, firewall prompts from new exe paths, warm-pass helpe
 disks filling with build output nobody deleted. Nothing reacted when the owner closed the game either.
 
 The server uses Python and the official `mcp` SDK (FastMCP) over stdio. It has no dependencies beyond `mcp` and `psutil`,
-both already installed for Python 3.11 on the desktop (`python -m pip install "mcp>=1.2" psutil` elsewhere).
+both already installed for Python 3.11 on the desktop (`python -m pip install "mcp>=1.2,<2" psutil` elsewhere).
 
 ```
 tools/gdws-mcp/
