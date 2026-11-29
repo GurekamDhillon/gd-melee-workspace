@@ -70,7 +70,7 @@ BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 LEVELS = ("info", "ok", "warn", "error")
 LANE_STATUS = ("open", "closed", "merging", "idle")
 JOB_STATES = ("queued", "claimed", "done", "failed", "cancelled")
-LEVEL_PREFIX = {"info": "", "ok": "[ok] ", "warn": "[warn] ", "error": "[error] "}
+LEVEL_PREFIX = {"info": "", "ok": "[ok] ", "warn": "[warn] ", "error": "[error] ", "action": "[needs you] "}
 
 
 # ====================================================================== scrubbing (same rules as gdws/rules.py)
@@ -519,6 +519,7 @@ class Notifier:
         self.webhook = env.get("DISCORD_WEBHOOK_URL", "").strip()
         self.token = env.get("DISCORD_BOT_TOKEN", "").strip()
         self.channel = env.get("DISCORD_CHANNEL_ID", "").strip()
+        self.owner = env.get("DISCORD_OWNER_ID", "").strip()      # pinged on action/error levels only
         if self.webhook and not re.match(r"^https://(discord|discordapp)\.com/api/webhooks/\d+/[\w-]+$", self.webhook):
             self.webhook = ""
         self.opener = opener or urllib.request.urlopen
@@ -541,7 +542,11 @@ class Notifier:
             if len(self.sent) >= self.per_hour:
                 return {"sent": False, "reason": "notify rate limit (per hour)", "text": line}
             self.sent.append(now)
-        body = json.dumps({"content": line, "allowed_mentions": {"parse": []}}).encode()
+        mentions: dict = {"parse": []}
+        if level in ("action", "error") and self.owner.isdigit():
+            line = f"<@{self.owner}> " + line
+            mentions["users"] = [self.owner]
+        body = json.dumps({"content": line, "allowed_mentions": mentions}).encode()
         if self.webhook:
             req = urllib.request.Request(self.webhook, data=body, method="POST",
                                          headers={"Content-Type": "application/json", "User-Agent": "gdws-coordinator"})
