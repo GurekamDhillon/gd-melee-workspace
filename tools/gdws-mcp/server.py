@@ -171,5 +171,30 @@ async def machines() -> dict:
     return await _call(ws.machines)
 
 
+@mcp.tool()
+async def review(target: str, kind: Literal["code", "risky", "plan", "write-plan"], focus: str = "") -> dict:
+    """Ask agy (the outside reviewer; runs on the desktop only) for a review or a plan, from any machine. target: a
+    branch (diffed against rust-port's merge-base), a range A..B, a file path, or <branch>:<path> (a laptop must push
+    its doc and use this form). kind: code (hydrogen-xhigh), risky = netcode/sync/rollback/protocol (hydrogen-xhigh and
+    carbon-high, two runs), plan (neon-xhigh, reviews a plan doc), write-plan (carbon-high writes a plan; `focus` is
+    the brief, target is a label such as "-"). Returns an id at once; poll review_status(id), read review_result(id),
+    or watch events() for 'review_done'. Never put secrets, user.json contents, player tags or disc data in `focus`."""
+    return await _call(ws.review, target, kind, focus)
+
+
+@mcp.tool()
+async def review_status(id: str) -> dict:
+    """State of an agy review request: queued, running, done, incomplete (a tool was soft-denied: findings may be
+    missing), failed. With a coordinator it is visible from every machine."""
+    return await _call(ws.review_status, id)
+
+
+@mcp.tool()
+async def review_result(id: str) -> dict:
+    """The review text (on the machine that ran it) or, from another machine, the digest: the top of the findings
+    (highest severity first) with counts, plus where the full text lives."""
+    return await _call(ws.review_result, id)
+
+
 if __name__ == "__main__":
     mcp.run()  # stdio

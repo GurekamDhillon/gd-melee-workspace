@@ -174,6 +174,14 @@ and one event stream (`coordinator/`). Then:
 Nothing sent to the coordinator may carry player data, replays, disc data or paths with user names. The client
 scrubs everything before it sends, and the server scrubs again.
 
+### `review(target, kind, focus="")`, `review_status(id)`, `review_result(id)`: agy, the outside reviewer
+Ask agy (Google Antigravity CLI; installed on the desktop only) for a code review, a risky-change review (netcode, sync,
+rollback, protocol), a plan review, or to write a plan. From the desktop or, through the coordinator, from the laptop.
+Models per kind are configurable (`review_models`; defaults and the Argon ban in `gdws/review.py`). At most 2 agy runs at
+once. Results are in `_build/agy-reviews/<id>/`, a `review_done` event is posted, and only a risky review with a
+high-severity finding pings Discord. Design, privacy rules, limits and agy's own review of the design:
+`docs/review.md`. Prompts: `review_prompts/`. Coordinator update steps: `coordinator/DEPLOY.md` section 10.
+
 ## The watcher
 
 `watcher.py` does one pass at a time. Each pass checks for:

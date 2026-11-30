@@ -92,6 +92,9 @@ class Procs:
                 f.write(b"\n[gdws] timed out; process tree killed\n")
                 return 124
 
+    def start_split(self, cmd: list[str], cwd: Path, env: dict, out: Path, err: Path) -> Child:
+        return start_split(self.platform, cmd, cwd, env, out, err, self.nice)
+
     def spawn(self, cmd: list[str], cwd: Path, env: dict, log: Path) -> int:
         """Start detached at below-normal priority; returns the pid."""
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -110,6 +113,38 @@ class Procs:
             return p.pid
         finally:
             f.close()
+
+
+class Child:
+    """A started child: poll() / wait() / kill(). Tests substitute their own."""
+
+    def __init__(self, popen: subprocess.Popen):
+        self._p = popen
+        self.pid = popen.pid
+
+    def poll(self):
+        return self._p.poll()
+
+    def kill(self) -> None:
+        kill_tree(self.pid)
+        try:
+            self._p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def start_split(platform: str, cmd: list[str], cwd: Path, env: dict, out: Path, err: Path, nice: int = 10) -> Child:
+    """Start `cmd` (no shell) at below-normal priority with stdout > out and stderr > err."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    err.parent.mkdir(parents=True, exist_ok=True)
+    full_env = {**os.environ, **env}
+    full_env = {k: v for k, v in full_env.items() if v is not None}      # an env value of None removes the variable
+    kw = prio_kwargs(platform, detached=False, nice=nice)
+    if platform == "windows":
+        kw["creationflags"] = kw.get("creationflags", 0) | NO_WINDOW
+    with open(out, "wb") as fo, open(err, "wb") as fe:
+        p = subprocess.Popen(cmd, cwd=str(cwd), env=full_env, stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, **kw)
+    return Child(p)
 
 
 def prio_kwargs(platform: str, detached: bool, nice: int = 10) -> dict:

@@ -208,3 +208,49 @@ sudo userdel gdws-coord
 ```
 
 `gdmelee.service` and the crash upload server are never touched by any of this.
+
+## 10. Updating a running coordinator for agy reviews
+
+The agy review service (`../docs/review.md`) needs the coordinator changes in this folder: claim by `kind`, a
+review job's bigger spec and result, `/v1/health` features, and `machine set-caps`. Until they are deployed,
+clients refuse to queue reviews through the coordinator, and the desktop worker will not claim (it never claims
+without `claim-kind`, so it cannot take other jobs by mistake). The desktop still reviews locally when it has no
+coordinator configured. **Existing machines, keys and the queue are untouched; the SQLite schema does not change.**
+
+Do this from a shell on the VPS (nothing here restarts anything else on it):
+
+```sh
+# 1. from the desktop, copy the new file (compare the hash on both sides)
+sha256sum tools/gdws-mcp/coordinator/coordinator.py                      # on the desktop (Git Bash)
+scp tools/gdws-mcp/coordinator/coordinator.py <you>@<vps>:~/coordinator.py
+
+# 2. on the VPS: keep the old copy, install the new one, restart only the coordinator
+sudo cp /opt/gdws-coordinator/coordinator.py /opt/gdws-coordinator/coordinator.py.prev
+sudo install -o root -g root -m 644 ~/coordinator.py /opt/gdws-coordinator/coordinator.py
+sha256sum /opt/gdws-coordinator/coordinator.py                           # must equal the desktop's
+sudo systemctl restart gdws-coordinator
+systemctl status gdws-coordinator --no-pager
+curl -s https://gdws.gsd.sh/v1/health     # must show "features": ["claim-kind", "review-result"]
+
+# 3. give the desktop the review capability (this REPLACES its list; list all of them)
+C="sudo -u gdws-coord python3 /opt/gdws-coordinator/coordinator.py --db /var/lib/gdws-coordinator/coord.db"
+$C machine list                                   # check the desktop's current caps first
+$C machine set-caps desktop --caps windows,iso,review
+$C machine list
+```
+
+Then on the **desktop only** add the same capability to `%APPDATA%\gdws\config.toml` (the laptop never gets it):
+
+```toml
+capabilities = ["windows", "iso", "review"]
+```
+
+and make sure the watcher runs every 5 minutes there (the scheduled task in the README), because it is what claims
+queued reviews. A request made on the desktop itself starts at once.
+
+Check it end to end from the laptop: `review` with target `-`, kind `write-plan`, focus `Reply with one line: ok`,
+then `review_status` until it says done (up to 5 minutes for the claim, plus the run), and `review_result`.
+
+Rollback: `sudo install -o root -g root -m 644 /opt/gdws-coordinator/coordinator.py.prev /opt/gdws-coordinator/coordinator.py
+&& sudo systemctl restart gdws-coordinator`. Reviews queued meanwhile stay queued; `$C jobs cancel <id>` drops them.
+Clients with the new code keep working against the old coordinator for everything except reviews.

@@ -1,6 +1,7 @@
 """Command-line access to the same tools (scripts, the watcher's background jobs, quick checks).
 
   python tools/gdws-mcp/cli.py <tool> ['<json args>']        e.g.  cli.py disk    cli.py janitor '{"dry_run": true}'
+  python tools/gdws-mcp/cli.py review '{"target": "port/waitbox", "kind": "code", "focus": ""}'   (also review_status/review_result '{"id": ...}')
   python tools/gdws-mcp/cli.py job <lane> <job> <tool> '<json args>'   (internal: a background job started by wait=false)
 """
 from __future__ import annotations
@@ -15,7 +16,8 @@ from gdws.config import load  # noqa: E402
 from gdws.core import Refused, Workspace  # noqa: E402
 
 TOOLS = ("build", "run_game", "owner_play", "lanes", "lane_open", "lane_close", "disk", "janitor", "merge",
-         "events", "notify", "ask", "queue_add", "queue_claim", "queue_update", "queue_status", "machines", "heartbeat")
+         "events", "notify", "ask", "queue_add", "queue_claim", "queue_update", "queue_status", "machines", "heartbeat",
+         "review", "review_status", "review_result", "review_work", "review_run")
 
 
 def call(ws: Workspace, tool: str, args: dict) -> dict:

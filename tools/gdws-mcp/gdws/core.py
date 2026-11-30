@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import coord as coordmod
 from . import discord, rules
+from .review import ReviewRefused, Reviewer
 from .config import Config, check_lane
 from .procs import Procs, git, newest_mtime, python_exe, remove_tree, tree_size, walk_no_links
 from .store import EventLog, Registry, log, now_iso, read_json, write_json
@@ -698,6 +699,38 @@ class Workspace:
         out["self"] = self.cfg.machine
         return out
 
+    # ------------------------------------------------------------ 9. agy review (docs/review.md)
+
+    @property
+    def reviewer(self) -> Reviewer:
+        if getattr(self, "_reviewer", None) is None:
+            self._reviewer = Reviewer(self)
+        return self._reviewer
+
+    def _rv(self, fn, *a):
+        try:
+            return fn(*a)
+        except ReviewRefused as e:
+            raise Refused(str(e)) from None
+
+    def review(self, target: str, kind: str, focus: str = "") -> dict:
+        """Ask agy for a review (kind code|risky|plan) or a plan (write-plan; `focus` is the brief). Returns the id."""
+        return self._rv(self.reviewer.request, target, kind, focus)
+
+    def review_status(self, id: str) -> dict:
+        return self._rv(self.reviewer.status, id)
+
+    def review_result(self, id: str) -> dict:
+        return self._rv(self.reviewer.result, id)
+
+    def review_work(self) -> dict:
+        """Claim review requests this machine may run and start their runners (the watcher calls it every pass)."""
+        return self._rv(self.reviewer.work)
+
+    def review_run(self, id: str) -> dict:
+        """Internal: drive one request to the end (a detached `cli.py review_run`)."""
+        return self._rv(self.reviewer.run, id)
+
     # ------------------------------------------------------------ watcher
 
     def ensure_watcher(self) -> dict:
@@ -753,6 +786,13 @@ class Workspace:
                         txt = f"lane {name}: {p.get('kind')} job ended without a report"
                         out.append(self.ev.append("lane finished", txt, "error", lane=name, pid=p.get("pid")))
                         self.notify(txt, "error")
+        if "review" in self.cfg.capabilities or not self.coord:     # agy requests: claim and start runners
+            try:
+                started = self.review_work().get("started") or []
+                for rid in started:
+                    out.append({"text": f"review {rid} started"})
+            except Exception as e:  # noqa: BLE001 - the watcher keeps watching
+                log(self.cfg, f"review_work failed: {type(e).__name__}")
         if self.coord:      # keep this machine alive in the coordinator and send what the outbox holds
             try:
                 self.heartbeat()
