@@ -30,9 +30,10 @@ DIFF_KINDS = ("code", "risky")
 # kind -> model ids, one agy run each. Config `review_models` overrides entries. The owner asked for the fanciest
 # Gemini model for plan writing (carbon-high is the top carbon tier; there is no carbon-xhigh).
 DEFAULT_MODELS = {
-    "code": ["gemini-4-hydrogen-xhigh"],
-    "risky": ["gemini-4-hydrogen-xhigh", "gemini-4-carbon-high"],
-    "plan": ["gemini-4-neon-xhigh"],
+    # Usage budget (owner, Nov 29): one model per review, top tiers only where it pays.
+    "code": ["gemini-4-hydrogen-high"],
+    "risky": ["gemini-4-hydrogen-xhigh"],
+    "plan": ["gemini-4-neon-high"],
     "write-plan": ["gemini-4-carbon-high"],
 }
 FORBIDDEN_MODEL_PARTS = ("argon",)      # Gemini 4 Argon is removed on 2026-11-30

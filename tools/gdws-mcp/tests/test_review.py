@@ -81,6 +81,9 @@ def make_review_ws(tmp_path, git_repo: bool = False):
     touch(agy, b"fake")
     ws.cfg.agy_path = str(agy)
     ws.cfg.capabilities = ["windows", "iso", "review"]
+    # Pin the models the runner tests' fake agy answers for (the defaults follow the usage budget).
+    ws.cfg.review_models = {"code": ["gemini-4-hydrogen-xhigh"], "risky": ["gemini-4-hydrogen-xhigh", "gemini-4-carbon-high"],
+                            "plan": ["gemini-4-neon-xhigh"], "write-plan": ["gemini-4-carbon-high"]}
     ws._reviewer = rv.Reviewer(ws, sleep=lambda s: None)
     ws._reviewer.poll_s = 0
     ws.notified = []
@@ -100,9 +103,10 @@ def branch_with_change(ws, name="port/feat", fname="rust/a.rs", body="fn a() {}\
 
 def test_default_models_per_kind(tmp_path):
     ws = make_review_ws(tmp_path)
-    assert rv.models_for(ws.cfg, "code") == ["gemini-4-hydrogen-xhigh"]
-    assert rv.models_for(ws.cfg, "risky") == ["gemini-4-hydrogen-xhigh", "gemini-4-carbon-high"]
-    assert rv.models_for(ws.cfg, "plan") == ["gemini-4-neon-xhigh"]
+    ws.cfg.review_models = {}
+    assert rv.models_for(ws.cfg, "code") == ["gemini-4-hydrogen-high"]
+    assert rv.models_for(ws.cfg, "risky") == ["gemini-4-hydrogen-xhigh"]
+    assert rv.models_for(ws.cfg, "plan") == ["gemini-4-neon-high"]
     assert rv.models_for(ws.cfg, "write-plan") == ["gemini-4-carbon-high"]
     with pytest.raises(rv.ReviewRefused):
         rv.models_for(ws.cfg, "other")
@@ -112,7 +116,7 @@ def test_models_come_from_config_and_argon_is_never_used(tmp_path):
     ws = make_review_ws(tmp_path)
     ws.cfg.review_models = {"code": ["gemini-4-neon-high"]}
     assert rv.models_for(ws.cfg, "code") == ["gemini-4-neon-high"]
-    assert rv.models_for(ws.cfg, "plan") == ["gemini-4-neon-xhigh"]     # unlisted kinds keep the default
+    assert rv.models_for(ws.cfg, "plan") == ["gemini-4-neon-high"]     # unlisted kinds keep the default
     for bad in ("gemini-4-argon-high", "gemini-pro-orchestrator-argon", "GEMINI-4-ARGON-LOW"):
         ws.cfg.review_models = {"code": [bad]}
         with pytest.raises(rv.ReviewRefused, match="Argon"):
