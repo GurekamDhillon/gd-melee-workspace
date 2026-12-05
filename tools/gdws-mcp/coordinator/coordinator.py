@@ -9,6 +9,7 @@ reverse proxy (DEPLOY.md), or TLS itself with --tls-cert/--tls-key. It refuses a
   python3 coordinator.py machine add <name> --caps windows,iso      prints the machine's key ONCE
   python3 coordinator.py machine rotate <name>                      new key, the old one stops working
   python3 coordinator.py machine revoke <name>
+  python3 coordinator.py machine set-caps <name> --caps windows,iso,review     replaces the machine's capabilities
   python3 coordinator.py machine list
   python3 coordinator.py lock status | lock break
   python3 coordinator.py jobs list [--state queued] | jobs cancel <id>
@@ -22,7 +23,7 @@ API (JSON; every route but /v1/health needs "Authorization: Bearer <machine key>
   POST /v1/heartbeat              {load, free_gb, running_jobs, capacity:{heavy,light}, caps, platform, owner_playing}
   GET  /v1/machines
   POST /v1/jobs                   {kind, spec, needs:[cap], weight:heavy|light, note}      -> {id}
-  POST /v1/jobs/claim             {weight?}                                                -> {job|null}
+  POST /v1/jobs/claim             {weight?, kind?}                                                -> {job|null}
   POST /v1/jobs/<id>/progress     {note}
   POST /v1/jobs/<id>/finish       {note, result}
   POST /v1/jobs/<id>/fail         {note, result}
@@ -63,16 +64,20 @@ MAX_BODY = 16 * 1024
 MAX_SPEC = 4096
 MAX_NOTE = 2000         # a job note can carry the asker's instructions
 MAX_TAIL = 6000         # a failed build's error digest on its event; inside MAX_BODY with the rest of the event
+MAX_SPEC_REVIEW = 8192      # agy review jobs: the brief travels as lines
+MAX_RESULT = 2048
+MAX_RESULT_REVIEW = 14336   # agy review jobs: counts plus a digest of the findings
+FEATURES = ["claim-kind", "review-result"]   # what gdws clients may rely on (GET /v1/health)
 MAX_EVENTS_KEPT = 50000
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,40}$")
 CAP_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 EVENT_KIND_RE = re.compile(r"^[a-z][a-z0-9 _-]{0,31}$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
-LEVELS = ("info", "ok", "warn", "error")
+LEVELS = ("info", "ok", "warn", "error", "action")
 LANE_STATUS = ("open", "closed", "merging", "idle")
 JOB_STATES = ("queued", "claimed", "done", "failed", "cancelled")
-LEVEL_PREFIX = {"info": "", "ok": "[ok] ", "warn": "[warn] ", "error": "[error] "}
+LEVEL_PREFIX = {"info": "", "ok": "[ok] ", "warn": "[warn] ", "error": "[error] ", "action": "[needs you] "}
 
 
 # ====================================================================== scrubbing (same rules as gdws/rules.py)
@@ -246,6 +251,13 @@ class Store:
                        (name, key_hash(key), json.dumps(caps), self.now()))
         return key
 
+    def set_caps(self, name: str, caps: list[str]) -> list[str]:
+        caps = _caps(caps)
+        with self.tx() as db:
+            if db.execute("UPDATE machines SET caps=? WHERE name=?", (json.dumps(caps), name)).rowcount != 1:
+                raise Bad(404, "no such machine")
+        return caps
+
     def rotate(self, name: str) -> str:
         key = new_key()
         with self.tx() as db:
@@ -330,7 +342,7 @@ class Store:
         if weight not in ("heavy", "light"):
             raise Bad(400, "weight must be heavy or light")
         needs = _caps(body.get("needs"))
-        spec = _json_small(body.get("spec") or {}, MAX_SPEC)
+        spec = _json_small(body.get("spec") or {}, MAX_SPEC_REVIEW if kind == "review" else MAX_SPEC)
         note = scrub_text(body.get("note") or "", MAX_NOTE)
         with self.tx() as db:
             if db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','claimed')").fetchone()[0] >= 1000:
@@ -342,9 +354,11 @@ class Store:
             self._event(db, by, "job queued", "info", f"job {jid} queued: {kind} ({weight})", {})
         return jid
 
-    def claim(self, machine: sqlite3.Row, weight: str | None) -> dict | None:
+    def claim(self, machine: sqlite3.Row, weight: str | None, kind: str | None = None) -> dict | None:
         if weight not in (None, "heavy", "light"):
             raise Bad(400, "weight must be heavy or light")
+        if kind is not None and (not isinstance(kind, str) or not KIND_RE.match(kind)):
+            raise Bad(400, "bad job kind")
         self.release_stale()
         with self.tx() as db:
             m = db.execute("SELECT caps, heartbeat FROM machines WHERE name=?", (machine["name"],)).fetchone()
@@ -356,9 +370,15 @@ class Store:
             limit = {"heavy": int(cap.get("heavy", 1)), "light": int(cap.get("light", 2))}
             held = dict(db.execute("SELECT weight, COUNT(*) FROM jobs WHERE state='claimed' AND machine=? "
                                    "GROUP BY weight", (machine["name"],)).fetchall())
-            for j in db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id LIMIT 200").fetchall():
+            if kind:     # filter in SQL: 200 queued jobs of another kind must not starve this one
+                rows = db.execute("SELECT * FROM jobs WHERE state='queued' AND kind=? ORDER BY id LIMIT 200", (kind,)).fetchall()
+            else:
+                rows = db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id LIMIT 200").fetchall()
+            for j in rows:
                 if weight and j["weight"] != weight:
                     continue
+                if j["kind"] == "review" and kind != "review":
+                    continue       # review jobs go only to a worker that asks for them (agy runs on one machine)
                 if not set(json.loads(j["needs"])) <= caps:
                     continue
                 if held.get(j["weight"], 0) >= limit[j["weight"]]:
@@ -382,7 +402,7 @@ class Store:
                 db.execute("UPDATE jobs SET progress=?, updated=? WHERE id=?", (note, self.now(), jid))
             else:
                 state = "done" if action == "finish" else "failed"
-                res = _json_small(body.get("result") or {}, 2048)
+                res = _json_small(body.get("result") or {}, MAX_RESULT_REVIEW if j["kind"] == "review" else MAX_RESULT)
                 db.execute("UPDATE jobs SET state=?, progress=?, result=?, updated=? WHERE id=?",
                            (state, note, res, self.now(), jid))
                 self._event(db, machine, "job " + state, "ok" if state == "done" else "error",
@@ -526,6 +546,7 @@ class Notifier:
         self.webhook = env.get("DISCORD_WEBHOOK_URL", "").strip()
         self.token = env.get("DISCORD_BOT_TOKEN", "").strip()
         self.channel = env.get("DISCORD_CHANNEL_ID", "").strip()
+        self.owner = env.get("DISCORD_OWNER_ID", "").strip()      # pinged on action/error levels only
         if self.webhook and not re.match(r"^https://(discord|discordapp)\.com/api/webhooks/\d+/[\w-]+$", self.webhook):
             self.webhook = ""
         self.opener = opener or urllib.request.urlopen
@@ -548,7 +569,11 @@ class Notifier:
             if len(self.sent) >= self.per_hour:
                 return {"sent": False, "reason": "notify rate limit (per hour)", "text": line}
             self.sent.append(now)
-        body = json.dumps({"content": line, "allowed_mentions": {"parse": []}}).encode()
+        mentions: dict = {"parse": []}
+        if level in ("action", "error") and self.owner.isdigit():
+            line = f"<@{self.owner}> " + line
+            mentions["users"] = [self.owner]
+        body = json.dumps({"content": line, "allowed_mentions": mentions}).encode()
         if self.webhook:
             req = urllib.request.Request(self.webhook, data=body, method="POST",
                                          headers={"Content-Type": "application/json", "User-Agent": "gdws-coordinator"})
@@ -609,7 +634,7 @@ class App:
         path = u.path.rstrip("/") or "/"
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         if path == "/v1/health" and method == "GET":
-            return 200, {"ok": True}
+            return 200, {"ok": True, "features": FEATURES}
         # auth: bearer key per machine; failures are rate limited per address
         auth = headers.get("Authorization", "")
         key = auth[7:].strip() if auth.startswith("Bearer ") else ""
@@ -657,7 +682,7 @@ class App:
             self.store.release_stale()
             return 200, {"jobs": self.store.jobs(q.get("state") or None, int(_num(_int(q.get("limit")), 1, 500, 50)))}
         if route == ("POST", "/v1/jobs/claim"):
-            return 200, {"job": self.store.claim(m, data.get("weight"))}
+            return 200, {"job": self.store.claim(m, data.get("weight"), data.get("kind"))}
         mt = re.match(r"^/v1/jobs/(\d{1,12})/(progress|finish|fail)$", path)
         if mt and method == "POST":
             return 200, {"ok": True, "job": self.store.job_update(name, int(mt.group(1)), mt.group(2), data)}
@@ -794,9 +819,9 @@ def main(argv: list[str]) -> int:
     s.add_argument("--tls-cert")
     s.add_argument("--tls-key")
     mp = sub.add_parser("machine")
-    mp.add_argument("action", choices=("add", "rotate", "revoke", "list"))
+    mp.add_argument("action", choices=("add", "rotate", "revoke", "list", "set-caps"))
     mp.add_argument("name", nargs="?")
-    mp.add_argument("--caps", default="")
+    mp.add_argument("--caps", default=None)
     lp = sub.add_parser("lock")
     lp.add_argument("action", choices=("status", "break"))
     jp = sub.add_parser("jobs")
@@ -827,8 +852,14 @@ def main(argv: list[str]) -> int:
             if not a.name:
                 print("a machine name is required", file=sys.stderr)
                 return 2
+            if a.action == "set-caps":
+                if a.caps is None:
+                    print("set-caps needs --caps (it replaces the list)", file=sys.stderr)
+                    return 2
+                print(f"machine {a.name}: caps now {store.set_caps(a.name, _caps(a.caps))}")
+                return 0
             if a.action == "add":
-                key = store.add_machine(a.name, _caps(a.caps))
+                key = store.add_machine(a.name, _caps(a.caps or ""))
             elif a.action == "rotate":
                 key = store.rotate(a.name)
             else:

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import coord as coordmod
 from . import discord, rules
+from .review import ReviewRefused, Reviewer
 from .config import Config, check_lane
 from .procs import Procs, git, newest_mtime, python_exe, remove_tree, tree_size, walk_no_links
 from .store import EventLog, Registry, log, now_iso, read_json, write_json
@@ -533,6 +534,12 @@ class Workspace:
     def merge(self, lane: str, dry_run: bool = False, wait: bool = True) -> dict:
         """owner-builds-real-net, merge-to-rust-port-often: checks, then a fast-forward push to pub rust-port."""
         ln = self._lane(lane)
+        # coach-live-private: coach lanes live on the private gd-melee-coach repo; pub (GurekamDhillon/melee) is
+        # PUBLIC. Refuse any merge of them, dry runs included, so the tool can never push coach code to pub.
+        branch = str(ln.get("branch") or "")
+        if lane.startswith("coach") or branch.startswith("coach/"):
+            raise Refused("coach lanes never merge to pub rust-port (coach-live-private); push the lane's branch "
+                          "to the private 'coach' remote instead")
         why = self.owner_playing()
         if why:
             raise Refused(f"{why}; merges wait until the game exits")
@@ -627,6 +634,22 @@ class Workspace:
 
     def events(self, since=None, limit: int = 200) -> dict:
         return self.ev.read(since, limit)
+
+    def ask(self, question: str, options: list[str] | None = None) -> dict:
+        """A question in the owner's Discord channel answered by reaction; the listener turns the answer into an
+        owner_answer event (kind owner_answer, data: question id, emoji, option)."""
+        r = discord.ask(self.cfg, question, options)
+        if r.get("sent"):
+            qf = self.cfg.state / "questions.json"
+            try:
+                qs = json.loads(qf.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                qs = {}
+            qs[r["id"]] = {"question": rules.sanitize(question), "emojis": r["emojis"], "options": r["options"]}
+            qf.parent.mkdir(parents=True, exist_ok=True)
+            qf.write_text(json.dumps(qs, ensure_ascii=False, indent=1), encoding="utf-8")
+            self.ev.append("owner_question", rules.sanitize(question), level="action", question_id=r["id"], options=r["options"])
+        return r
 
     def notify(self, text: str, level: str = "info") -> dict:
         if self.coord:      # the coordinator holds the Discord settings; this machine needs no Discord secret
@@ -743,6 +766,38 @@ class Workspace:
         out["self"] = self.cfg.machine
         return out
 
+    # ------------------------------------------------------------ 9. agy review (docs/review.md)
+
+    @property
+    def reviewer(self) -> Reviewer:
+        if getattr(self, "_reviewer", None) is None:
+            self._reviewer = Reviewer(self)
+        return self._reviewer
+
+    def _rv(self, fn, *a):
+        try:
+            return fn(*a)
+        except ReviewRefused as e:
+            raise Refused(str(e)) from None
+
+    def review(self, target: str, kind: str, focus: str = "") -> dict:
+        """Ask agy for a review (kind code|risky|plan) or a plan (write-plan; `focus` is the brief). Returns the id."""
+        return self._rv(self.reviewer.request, target, kind, focus)
+
+    def review_status(self, id: str) -> dict:
+        return self._rv(self.reviewer.status, id)
+
+    def review_result(self, id: str) -> dict:
+        return self._rv(self.reviewer.result, id)
+
+    def review_work(self) -> dict:
+        """Claim review requests this machine may run and start their runners (the watcher calls it every pass)."""
+        return self._rv(self.reviewer.work)
+
+    def review_run(self, id: str) -> dict:
+        """Internal: drive one request to the end (a detached `cli.py review_run`)."""
+        return self._rv(self.reviewer.run, id)
+
     # ------------------------------------------------------------ watcher
 
     def ensure_watcher(self) -> dict:
@@ -798,6 +853,13 @@ class Workspace:
                         txt = f"lane {name}: {p.get('kind')} job ended without a report"
                         out.append(self.ev.append("lane finished", txt, "error", lane=name, pid=p.get("pid")))
                         self.notify(txt, "error")
+        if "review" in self.cfg.capabilities or not self.coord:     # agy requests: claim and start runners
+            try:
+                started = self.review_work().get("started") or []
+                for rid in started:
+                    out.append({"text": f"review {rid} started"})
+            except Exception as e:  # noqa: BLE001 - the watcher keeps watching
+                log(self.cfg, f"review_work failed: {type(e).__name__}")
         if self.coord:      # keep this machine alive in the coordinator and send what the outbox holds
             try:
                 self.heartbeat()

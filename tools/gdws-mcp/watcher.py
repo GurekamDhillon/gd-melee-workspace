@@ -24,6 +24,43 @@ from gdws.core import Workspace  # noqa: E402
 from gdws.store import log  # noqa: E402
 
 
+def tunnel_health(ws) -> str:
+    """The coordinator link: a tailcat forward hangs instead of exiting when the VPS side restarts (seen Nov 28), so
+    after two failed heartbeats in a row the forward is restarted. The address is a secret kept in the per-machine
+    config dir (coordinator.tcaddr); it is never logged. Windows only here: the laptop has its own systemd health
+    check. Returns what it did, for the watcher log."""
+    if not ws.cfg.coordinator_url or os.name != "nt":
+        return "skip"
+    import subprocess
+    cfgdir = Path(os.environ.get("APPDATA", "")) / "gdws"
+    addr_file, fails_file = cfgdir / "coordinator.tcaddr", ws.cfg.state / "tunnel_fails"
+    try:
+        ok = bool(ws.heartbeat().get("ok"))
+    except Exception:  # noqa: BLE001 - any failure counts as a failed heartbeat
+        ok = False
+    if ok:
+        fails_file.unlink(missing_ok=True)
+        return "ok"
+    try:
+        fails = int(fails_file.read_text().strip()) + 1
+    except (FileNotFoundError, ValueError):
+        fails = 1
+    fails_file.parent.mkdir(parents=True, exist_ok=True)
+    fails_file.write_text(str(fails))
+    if fails < 2 or not addr_file.is_file():
+        return f"heartbeat failed ({fails})"
+    tailcat = Path(os.environ.get("LOCALAPPDATA", "")) / "tailcat" / "tailcat.exe"
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"Name='tailcat.exe'\" | Where-Object { $_.CommandLine -match ' forward ' } | "
+                    "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"], capture_output=True, timeout=30)
+    port = ws.cfg.coordinator_url.rsplit(":", 1)[-1].strip("/")
+    subprocess.Popen([str(tailcat), "forward", addr_file.read_text().strip(), port],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                     creationflags=0x08000000 | 0x00000008)   # no window, detached
+    fails_file.unlink(missing_ok=True)
+    return "coordinator tunnel restarted after 2 failed heartbeats"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
@@ -34,6 +71,9 @@ def main() -> int:
     if a.once:
         for ev in ws.watch_once():
             print(ev.get("text"))
+        r = tunnel_health(ws)
+        if r not in ("ok", "skip"):
+            log(ws.cfg, f"watcher: {r}")
         return 0
     pidf = ws.cfg.watcher_pid
     try:

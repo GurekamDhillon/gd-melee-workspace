@@ -27,6 +27,12 @@ A machine is configured by an optional TOML file plus GDWS_* environment variabl
   merge_remote        GDWS_MERGE_REMOTE      pub             (the laptop: origin)
   live_sessions       GDWS_LIVE_SESSIONS     comma list of Claude session ids the janitor must keep
   capabilities        GDWS_CAPABILITIES      windows,iso on Windows; linux on Linux (what coordinator jobs may need)
+  agy                 GDWS_AGY               %LOCALAPPDATA%/agy/bin/agy on Windows, `which agy` elsewhere (desktop only)
+  review_models       GDWS_REVIEW_MODELS     JSON/table: kind -> [model ids] (gdws/review.py DEFAULT_MODELS; never argon)
+  review_base         GDWS_REVIEW_BASE       the branch a review diff starts from (default: default_base)
+  review_dir          GDWS_REVIEW_DIR        <root>/_build/agy-reviews
+  review_max_runs     GDWS_REVIEW_MAX_RUNS   2    (agy runs at once, machine-wide)
+  review_timeout_s    GDWS_REVIEW_TIMEOUT_S  1800
   coordinator_url     GDWS_COORDINATOR_URL   unset: no coordinator, everything stays local
   coordinator_key_file GDWS_COORDINATOR_KEY_FILE  a file holding this machine's key (never put the key in the toml)
                       GDWS_COORDINATOR_KEY   the key itself (for tests and one-off shells)
@@ -105,6 +111,12 @@ class Config:
     capabilities: list[str] = field(default_factory=list)
     coordinator_url: str = ""
     coordinator_key: str = ""
+    agy_path: str = ""               # "" = detect
+    review_models: dict = field(default_factory=dict)    # kind -> [model ids]; {} = review.DEFAULT_MODELS
+    review_base_ref: str = ""        # "" = default_base
+    review_max_runs: int = 2
+    review_timeout_s: int = 1800
+    review_dir_path: Path | None = None
     # path overrides (None: derived from root)
     game_repo_dir: Path | None = None
     worktrees_dir: Path | None = None
@@ -160,6 +172,12 @@ class Config:
     def owner_play_sh(self) -> Path: return self.root / "scratch" / "owner-play.sh"
     @property
     def upstream_news(self) -> Path: return self.root / "scratch" / "slippi-upstream" / "NEW-GAMEPLAY.txt"
+    @property
+    def review_dir(self) -> Path: return self.review_dir_path or (self.root / "_build" / "agy-reviews")
+    @property
+    def review_base(self) -> str: return self.review_base_ref or self.default_base
+    @property
+    def agy_slots(self) -> Path: return self.state / "agy-slots"
     @property
     def lock_dir(self) -> Path: return self.lock_root or (self.root / "scratch")
 
@@ -247,6 +265,8 @@ def load(root: str | os.PathLike | None = None, env: dict | None = None, platfor
         bash=str(get("bash") or _default_bash(plat)),
         max_games=int(get("max_games", 3)),
         jobs=int(get("jobs", 8)),
+        disk_warn_gb=float(get("disk_warn_gb", 25.0)),
+        disk_stop_gb=float(get("disk_stop_gb", 20.0)),
         drives=drives,
         live_sessions=live,
         platform=plat,
@@ -267,7 +287,32 @@ def load(root: str | os.PathLike | None = None, env: dict | None = None, platfor
         state_dir=path("state"),
         lock_root=path("lock_dir"),
         python=str(get("python") or ""),
+        agy_path=str(get("agy") or ""),
+        review_models=_models(get("review_models")),
+        review_base_ref=str(get("review_base") or ""),
+        review_max_runs=max(1, min(2, int(get("review_max_runs", 2)))),     # at most 2 agy runs at once, machine-wide
+        review_timeout_s=max(60, int(get("review_timeout_s", 1800))),
+        review_dir_path=path("review_dir"),
     )
+
+
+def _models(v) -> dict:
+    """review_models: a table (toml) or a JSON string (env). Values are lists of model ids (or one id)."""
+    import json
+    if isinstance(v, str):
+        v = json.loads(v) if v.strip() else {}
+    if v and not isinstance(v, dict):
+        raise ValueError("review_models must be a table of kind -> model ids")
+    out = {}
+    for k, ids in (v or {}).items():
+        ids = _list(ids)
+        for m in ids:
+            if "argon" in m.lower():       # Gemini 4 Argon is removed on 2026-11-30: never configurable
+                raise ValueError(f"review_models: {m} is never used (Gemini 4 Argon is removed on 2026-11-30)")
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$", m):
+                raise ValueError(f"review_models: bad model id {m!r}")
+        out[str(k)] = ids
+    return out
 
 
 def python_for(cfg: Config) -> str:

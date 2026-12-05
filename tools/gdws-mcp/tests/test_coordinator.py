@@ -87,7 +87,8 @@ def beat(c, key, **kw):
 # ======================================================================== auth
 
 def test_health_needs_no_key(coord):
-    assert req(coord, "GET", "/v1/health", key=None) == (200, {"ok": True})
+    st, body = req(coord, "GET", "/v1/health", key=None)
+    assert st == 200 and body["ok"] is True and "claim-kind" in body["features"]
 
 
 @pytest.mark.parametrize("key", [None, "nope", "gdws_" + "A" * 43, "Bearer x"])

@@ -17,7 +17,7 @@ mkdir -p ~/gdws && cp -r gdws-mcp/. ~/gdws/
 
 ```sh
 python3 -m venv ~/gdws/.venv
-~/gdws/.venv/bin/pip install --quiet "mcp>=1.2" psutil pytest
+~/gdws/.venv/bin/pip install --quiet "mcp>=1.2,<2" psutil pytest
 ```
 
 ## 3. The machine config
