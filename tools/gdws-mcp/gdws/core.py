@@ -22,6 +22,10 @@ from .store import EventLog, Registry, log, now_iso, read_json, write_json
 GB = 1024 ** 3
 WIP_RE = re.compile(r"\(NOT merge-ready\)|NOT MERGE-READY|^[0-9a-f]+ (WIP|DO NOT MERGE)( |:|$)")
 OWNER_EXE_RE = re.compile(r"melee[-A-Za-z0-9_]*\.exe", re.I)   # same pattern as owner-play.sh
+ERROR_RE = re.compile(r"^error(\[[A-Z]\d+\])?:(?! could not compile| aborting due to)")  # not the summary lines
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+FAIL_LOG_MAX = 6000     # chars; fits the coordinator's 16 KB body with the event around it (MIRROR_MAX)
+MIRROR_MAX = 12 * 1024  # bytes of JSON per mirrored event; the coordinator refuses bodies over 16 KB
 
 
 class Refused(Exception):
@@ -42,6 +46,51 @@ def _tail(path: Path, n: int = 30) -> str:
     except FileNotFoundError:
         return ""
     return "\n".join(data.splitlines()[-n:])
+
+
+def _fail_log(path: Path, errors: int = 12, context: int = 6, n: int = 30, max_len: int = FAIL_LOG_MAX) -> str:
+    """A failed build's log for its event: the first compiler errors, each with its ` --> file:line` and snippet,
+    then the tail. Cargo prints the errors first and pages of warnings after, so the tail alone loses them."""
+    try:
+        data = path.read_bytes()[:8_000_000].decode("utf-8", "replace")
+    except FileNotFoundError:
+        return ""
+    lines = ANSI_RE.sub("", data).splitlines()
+    keep: list[int] = []
+    found = 0
+    for i, line in enumerate(lines):
+        if not ERROR_RE.match(line):
+            continue
+        found += 1
+        if found > errors:
+            continue
+        keep.append(i)
+        for j in range(i + 1, min(i + 1 + context, len(lines))):
+            if not lines[j].strip() or ERROR_RE.match(lines[j]) or lines[j].startswith("warning"):
+                break
+            keep.append(j)
+    if not keep:
+        return _tail(path, n)
+    out, prev = [], -1
+    for i in keep:
+        if prev >= 0 and i != prev + 1:
+            out.append("")      # a blank line between error blocks, as cargo prints them
+        out.append(lines[i])
+        prev = i
+    if found > errors:
+        out.append(f"... {found - errors} more error(s) not shown")
+    head = "\n".join(out)
+    if len(head) > max_len * 2 // 3:    # cut at a line end: a cut mid-line could split a tag from its #number
+        head = head[: max_len * 2 // 3].rsplit("\n", 1)[0]
+    # the tail gets what is left, newest lines first; lines already shown above are not repeated
+    tail: list[str] = []
+    room = max_len - len(head) - 5
+    for i in range(len(lines) - 1, max(len(lines) - n, keep[-1]), -1):
+        room -= len(lines[i]) + 1
+        if room < 0:
+            break
+        tail.insert(0, lines[i])
+    return head + ("\n...\n" + "\n".join(tail) if tail else "")
 
 
 class Workspace:
@@ -140,8 +189,9 @@ class Workspace:
                     p["ok"] = ok
         tool = job.rsplit("-", 2)[0]
         text = f"lane {lane}: {tool} {'finished' if ok else 'FAILED'}"
+        keep = ("ok", "error", "exe", "size", "pushed", "steps") + (() if ok else ("tail",))  # a failure's errors
         self.ev.append("lane finished", text, "ok" if ok else "error", lane=lane, job=job,
-                       result={k: v for k, v in result.items() if k in ("ok", "error", "exe", "size", "pushed", "steps")})
+                       result={k: v for k, v in result.items() if k in keep})
         self.notify(text, "ok" if ok else "error")
 
     # ------------------------------------------------------------ 1. build
@@ -173,7 +223,7 @@ class Workspace:
                "log": str(logp), "seconds": round(time.time() - t0)}
         if rc != 0 or not exe.exists():
             res["error"] = "build failed" if rc else "build produced no exe"
-            res["tail"] = _tail(logp)
+            res["tail"] = _fail_log(logp)
             self._set_report(lane, {"tool": "build", "at": now_iso(), "ok": False, "error": res["error"]})
             return res
         data = exe.read_bytes()
@@ -484,6 +534,12 @@ class Workspace:
     def merge(self, lane: str, dry_run: bool = False, wait: bool = True) -> dict:
         """owner-builds-real-net, merge-to-rust-port-often: checks, then a fast-forward push to pub rust-port."""
         ln = self._lane(lane)
+        # coach-live-private: coach lanes live on the private gd-melee-coach repo; pub (GurekamDhillon/melee) is
+        # PUBLIC. Refuse any merge of them, dry runs included, so the tool can never push coach code to pub.
+        branch = str(ln.get("branch") or "")
+        if lane.startswith("coach") or branch.startswith("coach/"):
+            raise Refused("coach lanes never merge to pub rust-port (coach-live-private); push the lane's branch "
+                          "to the private 'coach' remote instead")
         why = self.owner_playing()
         if why:
             raise Refused(f"{why}; merges wait until the game exits")
@@ -522,7 +578,8 @@ class Workspace:
             steps.append({"step": step, "ok": False, "detail": msg})
             res["error"] = f"{step}: {msg}"
             self._set_report(lane, {"tool": "merge", "at": now_iso(), "ok": False, "error": res["error"]})
-            self.ev.append("lane finished", f"lane {lane}: merge stopped at {step}", "error", lane=lane)
+            self.ev.append("lane finished", f"lane {lane}: merge stopped at {step}", "error", lane=lane,
+                           **({"tail": res["tail"]} if res.get("tail") else {}))
             return res
 
         r = git(wt, "fetch", "-q", remote, "rust-port", timeout=600)
@@ -538,14 +595,14 @@ class Workspace:
         rc = self.procs.run(self._buildlock(lane, ["cargo", "check", "-p", "melee", "--features", "real-net",
                                                    "-j", str(self.cfg.jobs)], light=True), cwd=rust, env=env, log=logp)
         if rc != 0:
-            res["tail"] = _tail(logp)
+            res["tail"] = _fail_log(logp)
             return fail("cargo check real-net", f"rc={rc}")
         steps.append({"step": "cargo check real-net", "ok": True})
         gate = wt / "tools" / "rust-port" / "gate.sh"
         rc = self.procs.run(self._buildlock(lane, [self.cfg.bash, str(gate).replace("\\", "/")]), cwd=wt,
                             env={**env, "RELEASE": "1"}, log=logp)
         if rc != 0:
-            res["tail"] = _tail(logp)
+            res["tail"] = _fail_log(logp)
             return fail("gate", f"RELEASE=1 gate.sh rc={rc}")
         steps.append({"step": "gate", "ok": True})
         wip = [l for l in git(wt, "log", "--format=%h %s", f"{upstream}..HEAD").stdout.splitlines() if WIP_RE.search(l)]
@@ -618,12 +675,22 @@ class Workspace:
 
     def _mirror_event(self, ev: dict) -> None:
         """EventLog hook: every local event also goes to the coordinator (or its outbox). Text only, scrubbed;
-        the local `data` (paths, exe names, upstream lines) stays local except the lane name."""
+        the local `data` (paths, exe names, upstream lines) stays local except the lane name and a failure's
+        error digest (`tail`, scrubbed like the rest)."""
         body = {"kind": ev["kind"], "level": ev.get("level", "info"), "text": rules.sanitize(ev.get("text", ""), 300),
                 "ts": ev.get("ts")}
-        lane = (ev.get("data") or {}).get("lane")
+        data = ev.get("data") or {}
+        lane = data.get("lane")
         if isinstance(lane, str):
             body["data"] = {"lane": lane}
+        tail = data.get("tail") or (data.get("result") or {}).get("tail")
+        if isinstance(tail, str) and tail:
+            body.setdefault("data", {})["tail"] = tail
+            # a 413 would drop the whole event: cut the digest from the end (the errors come first) until it fits,
+            # at line ends so no tag loses its #number before the scrub
+            while len(json.dumps(rules.scrub(body))) > MIRROR_MAX and body["data"]["tail"]:
+                t = body["data"]["tail"]
+                body["data"]["tail"] = t[: len(t) // 2].rsplit("\n", 1)[0] if "\n" in t[: len(t) // 2] else ""
         try:
             self.coord.mirror("POST", "/v1/events", body)
         except Exception as e:  # noqa: BLE001 - a mirror never breaks local work

@@ -159,7 +159,8 @@ and one event stream (`coordinator/`). Then:
   refused there.
 - `merge` takes the coordinator's merge lock first (TTL 1 h) and releases it afterwards. **It fails closed**: no
   lock, no merge, whether the coordinator can't be reached or another machine holds the lock.
-- Every event also goes to the coordinator, as text with paths and tags stripped. Local `data` stays local.
+- Every event also goes to the coordinator, as text with paths and tags stripped. Local `data` stays local, except
+  the lane name and a failed build's error digest (the first errors with their locations, then the log tail).
 - `notify` goes through the coordinator, which holds the Discord settings. The machines need no Discord secret.
 - If the coordinator can't be reached, local work goes on. Mirror updates wait in `scratch/gdws/coord-outbox.jsonl`
   and are sent in order on the next contact (the watcher's heartbeat on every pass).

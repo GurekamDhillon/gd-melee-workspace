@@ -222,8 +222,14 @@ _ANYPATH = re.compile(r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\|(?<!\S)~[\\/]|(?<
 _DATAFILE = re.compile(r"\S+\.(?:slp|slpz|iso|gcm|ciso|gcz|rvz|wbfs|wia|nkit|dol|tgc)\b", re.I)
 
 
-def scrub_text(text: str, max_len: int = 500) -> str:
+# fields allowed past a status line's length: a job note, and a failure's error digest with its newlines
+LONG_FIELDS = {"note": (2000, False), "tail": (6000, True)}
+
+
+def scrub_text(text: str, max_len: int = 500, keep_lines: bool = False) -> str:
     """No paths (user names live in them), no player tags/codes, no replay or disc file names, no pings."""
+    if keep_lines:  # line by line: no pattern below spans whitespace, so this strips exactly what flattening would
+        return "\n".join(scrub_text(line, max_len) for line in str(text).splitlines())[:max_len]
     t = " ".join(str(text).split())
     t = _DATAFILE.sub("<file>", t)
     t = _ANYPATH.sub("<path>", t)
@@ -234,14 +240,14 @@ def scrub_text(text: str, max_len: int = 500) -> str:
     return t[:max_len]
 
 
-def scrub(value, depth: int = 0):
+def scrub(value, depth: int = 0, key: str | None = None):
     """Apply scrub_text to every string (keys included) in a JSON-able value; drop what nests too deep."""
     if depth > 6:
         return None
     if isinstance(value, str):
-        return scrub_text(value)
+        return scrub_text(value, *LONG_FIELDS.get(key, (500, False)))
     if isinstance(value, dict):
-        return {scrub_text(str(k), 64): scrub(v, depth + 1) for k, v in list(value.items())[:64]}
+        return {scrub_text(str(k), 64): scrub(v, depth + 1, str(k)) for k, v in list(value.items())[:64]}
     if isinstance(value, (list, tuple)):
         return [scrub(v, depth + 1) for v in list(value)[:64]]
     if value is None or isinstance(value, (bool, int, float)):

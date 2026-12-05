@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gdws import coord as coordmod  # noqa: E402
 from gdws.core import Refused, Workspace  # noqa: E402
 from test_coordinator import FakeDiscord, co  # noqa: E402
-from test_gdws import commit, git, git_ws, make_ws, register_lane  # noqa: E402
+from test_gdws import commit, git, git_ws, lane_with_worktree, make_ws, register_lane  # noqa: E402
 
 
 @pytest.fixture
@@ -196,3 +196,74 @@ def test_watch_once_heartbeats(tmp_path, server):
     ws.watch_once()
     ms = {m["name"]: m for m in server["store"].machines()}
     assert ms["desktop"]["alive"] and ms["desktop"]["platform"] == "windows"
+
+
+# ======================================================================== failed builds keep their compiler errors
+
+def cargo_log(n_errors: int, warn_bytes: int = 6000, warn_text: str = "unused variable") -> str:
+    """Cargo's order: the errors first, then pages of warnings, then the summary."""
+    out = []
+    for i in range(n_errors):
+        out += [f"error[E0{308 + i}]: mismatched types number {i}",
+                f"  --> src/melee/ft_{i}.rs:{10 + i}:5",
+                "   |",
+                f"{10 + i:<3}|     let x: u32 = load(\"/home/gd/melee_rust/x{i}\");   // for ABCD#123 a.b@c.com",
+                "   |                  ^^^^ expected `u32`, found `i64`",
+                "", ""]
+    k = 0
+    while sum(len(l) + 1 for l in out) < warn_bytes + 1000 * n_errors:
+        out += [f"warning: {warn_text} `w{k}`", f"  --> src/melee/w{k}.rs:1:1", "   |", ""]
+        k += 1
+    out += [f"error: could not compile `melee` (lib) due to {n_errors} previous errors; {k} warnings emitted"]
+    return "\n".join(out) + "\n"
+
+
+def failed_build(ws, procs, log_text: str) -> dict:
+    lane_with_worktree(ws)
+    procs.rc = 101
+    procs.on_run = lambda cmd, cwd, env: Path(procs.calls[-1]["log"]).write_text(log_text, encoding="utf-8")
+    res = ws.build("lane1")
+    assert not res["ok"] and res["error"] == "build failed"
+    ws.finish_job("lane1", "build-20261205-120000", res)      # what a wait=false job does with its result
+    return res
+
+
+def test_failed_build_errors_reach_local_and_coordinator_events(tmp_path, server):
+    ws, procs = make_ws(tmp_path)
+    attach(ws, server["url"], server["keys"]["laptop"], "laptop")
+    failed_build(ws, procs, cargo_log(3))
+    local = [e for e in ws.events()["events"] if e["kind"] == "lane finished"][-1]
+    remote = [e for e in server["store"].events(0, 100)["events"] if e["kind"] == "lane finished"][-1]
+    ltail, rtail = local["data"]["result"]["tail"], remote["data"]["tail"]
+    for i in range(3):
+        for t in (ltail, rtail):
+            assert f"error[E0{308 + i}]: mismatched types number {i}" in t
+            assert f"--> src/melee/ft_{i}.rs:{10 + i}:5" in t
+            assert "expected `u32`, found `i64`" in t
+    assert "could not compile" in rtail and "\n" in rtail                    # the tail too, newlines kept
+    blob = json.dumps(remote)
+    for bad in ("/home/gd", "melee_rust", "ABCD#123", "a.b@c.com"):
+        assert bad not in blob
+    assert "<path>" in rtail and "<code>" in rtail
+    assert len(rtail) <= co.MAX_TAIL and len(json.dumps(remote)) < co.MAX_BODY
+
+
+def test_failed_build_over_error_cap_still_fits(tmp_path, server):
+    ws, procs = make_ws(tmp_path)
+    attach(ws, server["url"], server["keys"]["laptop"], "laptop")
+    # non-ASCII warnings: \\u escapes make the JSON body ~6x the text, the mirror must still fit under 16 KB
+    failed_build(ws, procs, cargo_log(15, 20000, "\u00e9" * 400))
+    remote = [e for e in server["store"].events(0, 100)["events"] if e["kind"] == "lane finished"][-1]
+    t = remote["data"]["tail"]
+    assert "mismatched types number 0" in t and "--> src/melee/ft_11.rs:21:5" in t     # the first 12
+    assert "number 12" not in t and "3 more error(s) not shown" in t
+    assert len(t) <= co.MAX_TAIL and len(json.dumps(remote)) < co.MAX_BODY
+
+
+def test_long_job_note_round_trips(tmp_path, server):
+    ws_d, _ = make_ws(tmp_path / "d")
+    attach(ws_d, server["url"], server["keys"]["desktop"])
+    note = ("Two fixes: " + "keep the first compiler errors in the event, then the tail. " * 30)[:1900].rstrip()
+    jid = ws_d.queue_add("test", {"lane": "hero"}, note=note + " see /home/gd/gdws for ABCD#123")["id"]
+    got = [j for j in ws_d.queue_status()["jobs"] if j["id"] == jid][0]["note"]
+    assert got == note + " see <path> for <code>"

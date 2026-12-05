@@ -33,7 +33,7 @@ API (JSON; every route but /v1/health needs "Authorization: Bearer <machine key>
   POST /v1/merge-lock/acquire     {lane, ttl_s}       -> {ok, holder}
   POST /v1/merge-lock/release     {lane}
   GET  /v1/merge-lock
-  POST /v1/events                 {kind, level, text, data:{lane}}
+  POST /v1/events                 {kind, level, text, data:{lane, tail}}
   GET  /v1/events?since=&limit=
   POST /v1/notify                 {text, level}       -> {sent}
 
@@ -62,6 +62,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY = 16 * 1024
 MAX_SPEC = 4096
+MAX_NOTE = 2000         # a job note can carry the asker's instructions
+MAX_TAIL = 6000         # a failed build's error digest on its event; inside MAX_BODY with the rest of the event
 MAX_SPEC_REVIEW = 8192      # agy review jobs: the brief travels as lines
 MAX_RESULT = 2048
 MAX_RESULT_REVIEW = 14336   # agy review jobs: counts plus a digest of the findings
@@ -88,7 +90,9 @@ _EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
-def scrub_text(text, max_len: int = 300) -> str:
+def scrub_text(text, max_len: int = 300, keep_lines: bool = False) -> str:
+    if keep_lines:  # line by line: no pattern below spans whitespace, so this strips exactly what flattening would
+        return "\n".join(scrub_text(line, max_len) for line in str(text).splitlines())[:max_len]
     t = _CTRL.sub(" ", str(text))
     t = " ".join(t.split())
     t = _DATAFILE.sub("<file>", t)
@@ -339,7 +343,7 @@ class Store:
             raise Bad(400, "weight must be heavy or light")
         needs = _caps(body.get("needs"))
         spec = _json_small(body.get("spec") or {}, MAX_SPEC_REVIEW if kind == "review" else MAX_SPEC)
-        note = scrub_text(body.get("note") or "", 200)
+        note = scrub_text(body.get("note") or "", MAX_NOTE)
         with self.tx() as db:
             if db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('queued','claimed')").fetchone()[0] >= 1000:
                 raise Bad(429, "queue full")
@@ -516,9 +520,12 @@ class Store:
         if level not in LEVELS:
             raise Bad(400, "bad level")
         data = {}
-        lane = (body.get("data") or {}).get("lane") if isinstance(body.get("data"), dict) else None
+        bd = body.get("data") if isinstance(body.get("data"), dict) else {}
+        lane = bd.get("lane")
         if isinstance(lane, str) and NAME_RE.match(lane):
             data["lane"] = lane
+        if isinstance(bd.get("tail"), str) and bd["tail"]:     # a failure's compiler errors, newlines kept
+            data["tail"] = scrub_text(bd["tail"], MAX_TAIL, keep_lines=True)
         with self.tx() as db:
             return self._event(db, machine, kind, level, scrub_text(body.get("text") or "", 300), data)
 

@@ -179,7 +179,8 @@ $C jobs cancel 12
 - Every string that comes in is scrubbed before storage: paths (drive letters, UNC, `~/`, `/home/...` and the
   like, where user names live) become `<path>`, player tags and connect codes (`ABCD#123`) become `<code>`, replay
   and disc file names (`.slp`, `.slpz`, `.iso`, `.rvz`, ...) become `<file>`, e-mail addresses and `@everyone`/`@here`
-  are removed. Fields are whitelisted; event `data` keeps only a lane name.
+  are removed. Fields are whitelisted; event `data` keeps only a lane name and a failed build's
+  error digest (`tail`, up to 6000 characters, scrubbed line by line).
 - Limits: bodies up to 16 KB (the proxy enforces it too), 240 requests a minute per machine, 20 failed-auth requests
   per 10 minutes per address (then 429), 30 Discord lines an hour, 1000 open jobs, and the last 50,000 events.
 - The request log has the method, the path without the query, and the status. It never logs headers or bodies.
