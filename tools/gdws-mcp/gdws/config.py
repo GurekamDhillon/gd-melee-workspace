@@ -21,6 +21,10 @@ A machine is configured by an optional TOML file plus GDWS_* environment variabl
   bash                GDWS_BASH              Git Bash on Windows (never WSL's System32 bash), /usr/bin/bash on Linux
   max_games           GDWS_MAX_GAMES         3
   jobs                GDWS_JOBS              8    (cargo -j)
+  sccache_dir         GDWS_SCCACHE_DIR       C:/sccache (Windows; NOT on E:, the workspace drive), ~/.cache/sccache (Linux, on the ext4 disk)
+  sccache_size        GDWS_SCCACHE_SIZE      60G
+  disk_keep_gb        GDWS_DISK_KEEP_GB      60   (lane targets are kept while the workspace drive has more free than this; below it the janitor deletes the oldest first)
+  agent_linker        GDWS_AGENT_LINKER      rust-lld on Windows (agent builds only), empty on Linux: the profile-fast link step
   drives              GDWS_DRIVES            C:,D:,E: on Windows; /home,/ on Linux (mount points)
   owner_play          GDWS_OWNER_PLAY        true on Windows, false on Linux (owner play is desktop-only unless opted in)
   default_base        GDWS_DEFAULT_BASE      pub/rust-port   (the laptop: origin/rust-port)
@@ -96,6 +100,10 @@ class Config:
     jobs: int = 8                    # pc-memory-limits: cargo -j 8
     disk_warn_gb: float = 25.0       # event threshold
     disk_stop_gb: float = 20.0       # agent-disk-hygiene: stop under 20 GB free
+    disk_keep_gb: float = 60.0       # agent-disk-hygiene: keep lane targets above this much free, trim oldest below it
+    sccache_dir_path: Path | None = None
+    sccache_size: str = "60G"
+    agent_linker: str = ""           # linker for agent (profile fast) builds only; "" = the default linker
     drives: list[str] = field(default_factory=lambda: ["C:", "D:", "E:"])
     janitor_days: int = 7
     live_sessions: list[str] = field(default_factory=list)
@@ -192,6 +200,18 @@ class Config:
     def replays(self) -> Path: return self.replays_dir or (self.root / "_build" / "replays")
 
     def lane_dir(self, lane: str) -> Path: return self.agents_dir / check_lane(lane)
+    @property
+    def sccache_dir(self) -> Path:
+        # sccache lives off the workspace drive: Windows C:/sccache, Linux ~/.cache/sccache (never /mnt/<drive>)
+        return self.sccache_dir_path or (Path("C:/sccache") if self.windows else Path.home() / ".cache" / "sccache")
+
+    def cargo_env(self, agent: bool = False) -> dict:
+        """sccache for the dependencies (cargo_fast.sh honours these over its own E: default); the faster linker for agent builds only."""
+        env = {"SCCACHE_DIR": str(self.sccache_dir), "SCCACHE_CACHE_SIZE": self.sccache_size, "RUSTC_WRAPPER": "sccache"}
+        if agent and self.agent_linker and self.windows:
+            env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"] = self.agent_linker
+        return env
+
     def lane_target(self, lane: str) -> Path: return self.lane_dir(lane) / "target"
     def lane_bin(self, lane: str) -> Path: return self.lane_dir(lane) / "bin" / self.exe_name()
     def lane_worktree(self, lane: str) -> Path: return self.worktrees / check_lane(lane)
@@ -267,6 +287,10 @@ def load(root: str | os.PathLike | None = None, env: dict | None = None, platfor
         jobs=int(get("jobs", 8)),
         disk_warn_gb=float(get("disk_warn_gb", 25.0)),
         disk_stop_gb=float(get("disk_stop_gb", 20.0)),
+        disk_keep_gb=float(get("disk_keep_gb", 60.0)),
+        sccache_dir_path=path("sccache_dir"),
+        sccache_size=str(get("sccache_size") or "60G"),
+        agent_linker=str(get("agent_linker") if get("agent_linker") is not None else ("rust-lld" if plat == "windows" else "")),
         drives=drives,
         live_sessions=live,
         platform=plat,

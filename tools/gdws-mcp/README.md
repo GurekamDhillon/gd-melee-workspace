@@ -65,7 +65,11 @@ Builds `melee` for an open lane.
   for the string `wss: needs a build with`; if it's found, the build fails and nothing is copied. Rule:
   `owner-builds-real-net`.
 - `kind="agent"` defaults to `--profile fast`, which gives the same hashes as release.
-- Refuses while the owner plays and when the workspace drive has under 20 GB free. Rule: `agent-disk-hygiene`.
+- Sets `RUSTC_WRAPPER=sccache`, `SCCACHE_DIR` (`GDWS_SCCACHE_DIR`, default `C:/sccache`, never on E:) and
+  `SCCACHE_CACHE_SIZE=60G`. Agent builds also link with `rust-lld` (`GDWS_AGENT_LINKER`; Windows only). Owner builds keep
+  the default linker and use their own `_build/agents/<lane>/target-owner`, because changing the linker makes cargo
+  rebuild every build script and everything above it.
+- Refuses while the owner plays and when the workspace drive has under 20 GB free (after trimming old lane targets if it is under 60). Rule: `agent-disk-hygiene`.
 - The exe is copied over the lane's fixed path `bin/melee.exe`. Returns the exe path, its size, the HEAD hash, and
   `head_in_exe`, a hint for the banner-id check.
 - `wait=false` runs it as a detached job, which posts a `lane finished` event.
@@ -101,7 +105,9 @@ until the game exits.
 that name already exists, it is adopted. Refuses under 20 GB free.
 
 `lane_close` handles the hand-back cleanup:
-- Deletes `_build/agents/<lane>/`, plus `build/` and `rust/target/` in the worktree, and reports the bytes freed.
+- Deletes `_build/agents/<lane>/` except its `target/` (kept while the workspace drive has at least `GDWS_DISK_KEEP_GB`,
+  default 60, free; below that the target goes too), plus `build/` and `rust/target/` in the worktree, and reports the
+  bytes freed.
 - Removes the worktree (`git worktree remove`, never `--force`) only when `git status --porcelain` is empty and
   `git rev-list HEAD --not --remotes` is 0. Otherwise it keeps the worktree and says why.
 - Refuses while the lane has live processes.
@@ -111,7 +117,11 @@ that name already exists, it is adopted. Refuses under 20 GB free.
 `disk` reports free space on C:, D: and E: (`GDWS_DRIVES`) and lists the drives under 25 GB.
 
 `janitor` only proposes deletions, by rule:
-1. the dirs of closed lanes: `_build/agents/<lane>` and `<worktree>/build`;
+1. the dirs of closed lanes: `_build/agents/<lane>` and `<worktree>/build` (the lane's `target/` only while the drive is
+   under `GDWS_DISK_KEEP_GB` free);
+1b. under `GDWS_DISK_KEEP_GB` (60) free: the oldest lane `target/` dirs first, until the drive is back over it. Lanes
+   with a live process or a build lock, and targets touched in the last 30 minutes, are skipped. `build` does this by
+   itself (`trim_targets`) before it checks the 20 GB stop line;
 2. `_build/agents/*` dirs older than N days with no live lane. A lane counts as live when it is open in the registry,
    has a `worktrees/<name>` dir, or holds a build lock;
 3. `Temp\claude\<project>\<session>` dirs older than a day. Sessions listed in `GDWS_LIVE_SESSIONS` or

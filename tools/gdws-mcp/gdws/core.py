@@ -132,7 +132,30 @@ class Workspace:
             anchor = str(p)
         return self.disk_usage(anchor).free / GB
 
+    def trim_targets(self) -> dict:
+        """agent-disk-hygiene: under disk_keep_gb free, delete the oldest idle lane targets (only those) until it is met."""
+        freed, gone = 0, []
+        for c in self.janitor_candidates():
+            if not c["rule"].startswith("lane target") or c.get("protected"):
+                continue
+            p = Path(c["path"])
+            if _protected_inside(p, self.cfg):
+                continue
+            size = tree_size(p)
+            try:
+                remove_tree(p)
+            except OSError:
+                continue
+            freed += size
+            gone.append(str(p))
+        if gone:
+            log(self.cfg, f"trim_targets freed {freed} bytes: {gone}")
+            self.ev.append("janitor", f"trimmed {len(gone)} old lane target(s), {freed / GB:.1f} GB", freed=freed)
+        return {"freed_bytes": freed, "deleted": gone}
+
     def _disk_guard(self) -> None:
+        if self._free_gb(self.cfg.root) < self.cfg.disk_keep_gb:
+            self.trim_targets()
         free = self._free_gb(self.cfg.root)
         if free < self.cfg.disk_stop_gb:
             raise Refused(f"only {free:.1f} GB free on the workspace drive (stop under {self.cfg.disk_stop_gb:.0f} GB, "
@@ -209,11 +232,14 @@ class Workspace:
             return self._background(lane, "build", {"lane": lane, "kind": kind, "features": features or [],
                                                     "profile": profile if kind == "agent" else None})
         wt = Path(ln["worktree"])
-        target = self.cfg.lane_target(lane)
+        # agent builds link with rust-lld (see Config.cargo_env); owner builds keep the default linker in a target of
+        # their own, because a linker change makes cargo rebuild every build script and everything above it
+        target = self.cfg.lane_target(lane) if kind == "agent" else self.cfg.lane_dir(lane) / "target-owner"
         target.mkdir(parents=True, exist_ok=True)
         fast = wt / "tools" / "rust-port" / "cargo_fast.sh"
         cargo = [self.cfg.bash, str(fast).replace("\\", "/"), *args] if fast.exists() else ["cargo", *args]
-        env = {"CARGO_TARGET_DIR": str(target), "ALLOW_SHARED_TARGET": "1", "CARGO_BUILD_JOBS": str(self.cfg.jobs)}
+        env = {"CARGO_TARGET_DIR": str(target), "ALLOW_SHARED_TARGET": "1", "CARGO_BUILD_JOBS": str(self.cfg.jobs),
+               **self.cfg.cargo_env(agent=(kind == "agent"))}
         logp = self.cfg.lane_dir(lane) / "logs" / f"build-{_ts()}.log"
         t0 = time.time()
         rc = self.procs.run(self._buildlock(lane, cargo), cwd=wt / "rust" if (wt / "rust").is_dir() else wt,
@@ -400,6 +426,13 @@ class Workspace:
         wt = Path(lane["worktree"])
         dirs = [self.cfg.lane_dir(name), wt / "build", wt / "rust" / "target"]
         freed, removed = 0, []
+        if self._free_gb(self.cfg.root) >= self.cfg.disk_keep_gb:
+            # agent-disk-hygiene: the private target stays (a re-link, not a rebuild, next time); the janitor trims
+            # the oldest targets once the drive is under disk_keep_gb. Everything else of the lane still goes.
+            tgt = self.cfg.lane_target(name)
+            ld = self.cfg.lane_dir(name)
+            dirs = ([c for c in ld.iterdir() if c != tgt] if ld.is_dir() else []) + dirs[1:]
+            removed.append({"path": str(tgt), "kept": f"drive has >= {self.cfg.disk_keep_gb:.0f} GB free"})
         for d in dirs:
             if d.exists():
                 hit = _protected_inside(d, self.cfg)
@@ -471,10 +504,17 @@ class Workspace:
             why = rules.protected_reason(p, self.cfg)
             cands.append({"path": str(p), "rule": rule, **({"protected": why} if why else {})})
 
-        # rule 1: closed lanes' build output
+        low = self._free_gb(self.cfg.root) < self.cfg.disk_keep_gb
+        # rule 1: closed lanes' build output (their private target only while the drive is under disk_keep_gb)
         for n, l in lanes.items():
             if l.get("status") == "closed" and n not in open_lanes:
-                add(self.cfg.agents_dir / n, "closed lane")
+                if low:
+                    add(self.cfg.agents_dir / n, "closed lane")
+                else:
+                    ld = self.cfg.agents_dir / n
+                    for c in (ld.iterdir() if ld.is_dir() else []):
+                        if c != self.cfg.lane_target(n):
+                            add(c, "closed lane (target kept: plenty of disk)")
                 if l.get("worktree"):
                     add(Path(l["worktree"]) / "build", "closed lane")
         # rule 2: _build/agents/* older than N days with no live lane
@@ -482,6 +522,25 @@ class Workspace:
             for p in self.cfg.agents_dir.iterdir():
                 if p.is_dir() and p.name not in live and now - newest_mtime(p) > days * 86400:
                     add(p, f"_build/agents older than {days} days, no live lane")
+        # rule 2b: under disk_keep_gb free, the oldest lane targets go first (sccache is on C:, so a lane only re-links)
+        if low:
+            busy = lock_owners | {n for n, l in lanes.items()
+                                  if any(not p.get("done") and self.procs.pid_alive(p.get("pid")) for p in l.get("processes", []))}
+            ranked = []
+            if self.cfg.agents_dir.is_dir():
+                for d in self.cfg.agents_dir.iterdir():
+                    t = d / "target"
+                    if d.is_dir() and t.is_dir() and d.name not in busy and not any(c["path"] == str(d) for c in cands):
+                        m = newest_mtime(t, depth=1)
+                        if now - m > 1800:          # touched in the last 30 min: a build is probably running
+                            ranked.append((m, t))
+            need = (self.cfg.disk_keep_gb - self._free_gb(self.cfg.root)) * GB
+            for m, t in sorted(ranked):
+                if need <= 0:
+                    break
+                add(t, "lane target, oldest first (drive under disk_keep_gb free)")
+                add(t.parent / "target-owner", "lane target, oldest first (drive under disk_keep_gb free)")
+                need -= tree_size(t)
         # rule 3: Claude temp session dirs older than a day, except live sessions and dirs holding a git worktree
         tc = self.cfg.temp_claude
         if tc.is_dir():
@@ -590,7 +649,7 @@ class Workspace:
                                         "(a merge, never a rebase), re-run the checks, then merge(lane) again")
         steps.append({"step": "fast-forward", "ok": True})
         env = {"CARGO_TARGET_DIR": str(self.cfg.lane_target(lane)), "ALLOW_SHARED_TARGET": "1",
-               "CARGO_BUILD_JOBS": str(self.cfg.jobs)}
+               "CARGO_BUILD_JOBS": str(self.cfg.jobs), **self.cfg.cargo_env(agent=True)}
         rust = wt / "rust" if (wt / "rust").is_dir() else wt
         rc = self.procs.run(self._buildlock(lane, ["cargo", "check", "-p", "melee", "--features", "real-net",
                                                    "-j", str(self.cfg.jobs)], light=True), cwd=rust, env=env, log=logp)

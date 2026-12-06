@@ -177,11 +177,34 @@ def test_janitor_delete_never_touches_protected(tmp_path):
 
 
 def test_janitor_closed_lane_dirs(tmp_path):
-    ws, _ = make_ws(tmp_path)
+    ws, _ = make_ws(tmp_path, free_gb=30.0)                      # under disk_keep_gb: the target goes too
     touch(ws.cfg.root / "_build/agents/done/target/a.o")        # new, but the lane is closed
     register_lane(ws, "done", ws.cfg.root / "worktrees" / "gone", status="closed")
     res = ws.janitor(dry_run=True)
     assert [c["rule"] for c in res["candidates"] if c["action"] == "would delete"] == ["closed lane"]
+
+
+def test_janitor_closed_lane_keeps_target_with_plenty_of_disk(tmp_path):
+    ws, _ = make_ws(tmp_path)
+    touch(ws.cfg.root / "_build/agents/done/target/a.o")
+    touch(ws.cfg.root / "_build/agents/done/runs/r.log")
+    register_lane(ws, "done", ws.cfg.root / "worktrees" / "gone", status="closed")
+    rules = [(Path(c["path"]).name, c["rule"]) for c in ws.janitor(dry_run=True)["candidates"] if c["action"] == "would delete"]
+    assert [n for n, _ in rules] == ["runs"]
+
+
+def test_janitor_trims_oldest_idle_lane_targets_under_keep(tmp_path):
+    ws, _ = make_ws(tmp_path, free_gb=30.0)
+    for n in ("old", "older"):
+        touch(ws.cfg.root / f"_build/agents/{n}/target/a.o", b"x" * 100)
+        register_lane(ws, n, ws.cfg.root / "worktrees" / n)
+    age_tree(ws.cfg.root / "_build/agents/older", time.time() - 9 * 86400)
+    age_tree(ws.cfg.root / "_build/agents/old", time.time() - 3 * 86400)
+    touch(ws.cfg.root / "_build/agents/fresh/target/a.o")          # touched just now: a build may be running
+    register_lane(ws, "fresh", ws.cfg.root / "worktrees" / "fresh")
+    res = ws.trim_targets()
+    assert any("older" in p and p.endswith("target") for p in res["deleted"])
+    assert (ws.cfg.root / "_build/agents/fresh/target").exists()
 
 
 def test_janitor_open_lane_never_matched(tmp_path):
@@ -259,7 +282,9 @@ def test_owner_build_command_and_private_target(tmp_path):
     call = procs.calls[-1]
     assert call["cmd"][1].endswith("buildlock.sh") and call["cmd"][2:4] == ["run", "lane1"]
     assert "--features" in call["cmd"] and "real-net" in call["cmd"][call["cmd"].index("--features") + 1]
-    assert Path(call["env"]["CARGO_TARGET_DIR"]) == ws.cfg.root / "_build/agents/lane1/target"
+    assert Path(call["env"]["CARGO_TARGET_DIR"]) == ws.cfg.root / "_build/agents/lane1/target-owner"
+    assert "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER" not in call["env"]       # owner builds: the default linker
+    assert call["env"]["SCCACHE_DIR"] == str(ws.cfg.sccache_dir) and call["env"]["RUSTC_WRAPPER"] == "sccache"
     assert res["size"] == len(b"MZ good exe")
     assert Path(res["bin"]) == ws.cfg.lane_bin("lane1") and Path(res["bin"]).exists()
 
@@ -497,7 +522,8 @@ def test_lane_open_close_frees_and_removes_clean_pushed(tmp_path):
     touch(wt / "build" / "cargo" / "a.o", b"y" * 500)
     res = ws.lane_close("feat")
     assert res["worktree"]["removed"] is True
-    assert res["freed_bytes"] >= 1500 and not ws.cfg.lane_dir("feat").exists() and not wt.exists()
+    assert res["freed_bytes"] >= 500 and not wt.exists()
+    assert (ws.cfg.lane_target("feat") / "release" / "melee.exe").exists()      # plenty of disk: target kept
     assert ws.lanes()["lanes"]["feat"]["status"] == "closed"
 
 
