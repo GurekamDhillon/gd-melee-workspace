@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -267,6 +268,7 @@ class Workspace:
         try:
             shutil.copy2(exe, binp)
             res["bin"] = str(binp)
+            res["snapmask"] = self._lane_snapmask(exe, binp)
         except PermissionError:
             res["bin_error"] = "lane bin exe is in use (a run is going); not replaced"
         if kind == "owner":
@@ -274,6 +276,29 @@ class Workspace:
         self._set_report(lane, {"tool": "build", "at": now_iso(), "ok": True, "kind": kind, "size": len(data),
                                 "head": head})
         return res
+
+    def _lane_snapmask(self, exe: Path, binp: Path) -> str:
+        """Windows: the copied exe has no .pdb beside it, and without the host page mask (snapmask.rs) a
+        rollback run keeps GX decode in the tick (and MELEE_SNAP_CHECK compares every statics page). Write the
+        .snapmask sidecar beside the lane bin the way tools/rust-port/launcher/package.sh does: the PDB next to
+        the exe for one `--write-snapmask`, then removed."""
+        pdb = exe.with_suffix(".pdb")
+        if not self.cfg.windows or not pdb.exists():
+            return "n/a"
+        tmp_pdb = binp.with_suffix(".pdb")
+        try:
+            shutil.copy2(pdb, tmp_pdb)
+            r = subprocess.run([str(binp), "--write-snapmask"], cwd=str(binp.parent), capture_output=True,
+                               timeout=300)
+            ok = r.returncode == 0 and binp.with_suffix(".snapmask").exists()
+            return "written" if ok else f"failed (rc {r.returncode})"
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"failed ({type(e).__name__})"
+        finally:
+            try:
+                tmp_pdb.unlink()
+            except OSError:
+                pass
 
     # ------------------------------------------------------------ 2. run_game
 
