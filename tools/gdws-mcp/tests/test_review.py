@@ -447,7 +447,7 @@ def test_prompt_never_carries_the_diff_or_secrets(tmp_path):
     assert "unique_marker_fn" not in p and "ABCD#123" not in p and "<code>" in p
 
 
-def test_risky_runs_two_models_and_alerts_on_high(tmp_path):
+def test_risky_runs_two_models_and_does_not_tag_the_owner(tmp_path):
     ws = make_review_ws(tmp_path, git_repo=True)
     branch_with_change(ws)
     ws.procs.behaviour["gemini-4-carbon-high"] = {"text": "1. desync\nSeverity: high\n\nSEVERITY-SUMMARY: high=1 medium=0 low=0"}
@@ -456,8 +456,7 @@ def test_risky_runs_two_models_and_alerts_on_high(tmp_path):
     assert sorted(c["cmd"][c["cmd"].index("--model") + 1] for c in ws.procs.agy_calls) == \
         ["gemini-4-carbon-high", "gemini-4-hydrogen-xhigh"]
     assert res["state"] == "done" and res["high"] == 1 and res["low"] == 1
-    assert ws.notified == [("action", ws.notified[0][1])] and rid in ws.notified[0][1] and "1 high" in ws.notified[0][1]
-    assert "/" not in ws.notified[0][1]                         # nothing from the review text, no paths
+    assert ws.notified == []                                   # owner, Dec 6: the requesting session reads it, no "[needs you]"
     text = ws.review_result(rid)["text"]
     assert "## gemini-4-carbon-high (done)" in text and "## gemini-4-hydrogen-xhigh (done)" in text
 
@@ -680,7 +679,7 @@ def test_laptop_request_is_run_by_the_desktop_and_visible_to_both(tmp_path, serv
     assert "text" in desk.review_result(rid)                  # the full text is where agy ran
     evs = server["store"].events(0, 100)["events"]
     assert any(e["kind"] == "review_done" for e in evs)
-    assert desk.notified and desk.notified[0][0] == "action"
+    assert desk.notified == []                                 # review results never page the owner
     job = server["store"].jobs("done", 10)[0]
     assert job["result"]["digest"] and job["result"]["machine"] == "desktop"
 

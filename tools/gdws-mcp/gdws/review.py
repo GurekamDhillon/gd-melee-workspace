@@ -807,8 +807,8 @@ class Reviewer:
         line = summary_line(rid, kind, target, state, sev)
         self.ws.ev.append("review_done", line, "ok" if state == "done" else "warn" if state == "incomplete" else "error",
                           review=rid)
-        if kind == "risky" and sev["high"] > 0 and state in ("done", "incomplete"):
-            self.ws.notify(f"risky review {rid} found {sev['high']} high-severity finding(s): read the result", "action")
+        # No Discord post: the requesting session reads review_done and acts on the findings. The owner asked
+        # (Dec 6) not to be tagged "[needs you]" for a review result that only an agent needs to read.
         res = {"state": state, "models": meta["models"], **sev, "machine": self.cfg.machine, "digest": digest}
         self._tell_coordinator(rid, req.get("job"), "fail" if state == "failed" else "finish", res, line)
         return {"id": rid, **{k: meta[k] for k in ("state", "high", "medium", "low")}, "path": str(d / "result.md")}
