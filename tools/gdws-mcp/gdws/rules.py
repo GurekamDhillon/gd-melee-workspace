@@ -61,14 +61,20 @@ FORCED_GAME_ENV = {
     "MELEE_WINDOW_UNFOCUSED": "1",      # no-os-input-in-tests
     "MELEE_VOLUME": "3",                # test-volume-3pct
 }
+# Defaults a caller may override (unlike FORCED_GAME_ENV): hidden runs present offscreen, so Wayland never maps their
+# windows (port/warmhide2). A run that measures presenting itself passes MELEE_WINDOW_OFFSCREEN=0.
+DEFAULT_GAME_ENV = {
+    "MELEE_WINDOW_OFFSCREEN": "1",
+}
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 _URL_RE = re.compile(r"\b(?:wss?|https?|udp|tcp)://([^/\s:]+|\[[^\]]+\])", re.I)
 _IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 
 
 def game_env(lane: str, scenario: str, extra: dict | None = None) -> dict:
-    """The env a lane's game run gets on top of the parent's. Callers cannot override the forced keys."""
-    env = {}
+    """The env a lane's game run gets on top of the parent's. Callers may override the defaults, never the forced
+    keys."""
+    env = dict(DEFAULT_GAME_ENV)
     for k, v in (extra or {}).items():
         if not re.match(r"^MELEE_[A-Z0-9_]+$", str(k)):
             raise ValueError(f"env key {k!r} refused: only MELEE_* keys may be passed")

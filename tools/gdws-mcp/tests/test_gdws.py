@@ -353,10 +353,17 @@ def test_run_game_after_owner_exits_and_env(tmp_path):
     assert env["MELEE_INPUT"] == "n" and env["MELEE_PAD_IGNORE_ADAPTER"] == "1"
     assert env["MELEE_WINDOW_HIDDEN"] == "1" and env["MELEE_WINDOW_UNFOCUSED"] == "1" and env["MELEE_VOLUME"] == "3"
     assert env["MELEE_WINDOW_TITLE"] == "lane1 agent: fd fox"
+    assert env["MELEE_WINDOW_OFFSCREEN"] == "1"         # hidden runs present offscreen (warmhide2)
     assert procs.calls[-1]["cmd"][0] == str(ws.cfg.lane_bin("lane1"))   # the fixed exe path
     kinds = [e["kind"] for e in ws.events()["events"]]
     assert "game exited" not in kinds          # run_game does not consume the exit; status/watcher do
 
+
+def test_game_env_offscreen_default_and_override():
+    from gdws.rules import game_env
+    assert game_env("lane1", "x")["MELEE_WINDOW_OFFSCREEN"] == "1"
+    env = game_env("lane1", "x", {"MELEE_WINDOW_OFFSCREEN": "0"})   # a run that measures presenting
+    assert env["MELEE_WINDOW_OFFSCREEN"] == "0" and env["MELEE_WINDOW_HIDDEN"] == "1"
 
 def test_run_game_env_overrides_refused(tmp_path):
     ws, _ = make_ws(tmp_path)
