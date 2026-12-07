@@ -20,6 +20,16 @@ from .config import Config, check_lane
 from .procs import Procs, git, newest_mtime, python_exe, remove_tree, tree_size, walk_no_links
 from .store import EventLog, Registry, log, now_iso, read_json, write_json
 
+
+def _cargo_env(env: dict) -> dict:
+    """The worktree's rust-toolchain.toml pins a nightly (cargo-features in rust/Cargo.toml since 41514489a), which
+    only rustup's cargo honours: on a machine whose PATH reaches a system cargo first (the Linux laptop), put rustup's
+    ~/.cargo/bin first for every cargo / gate run. A no-op on Windows and where ~/.cargo/bin/cargo is missing."""
+    rb = Path.home() / ".cargo" / "bin"
+    if os.name != "nt" and (rb / "cargo").exists():
+        env = {**env, "PATH": f"{rb}{os.pathsep}{env.get('PATH', os.environ.get('PATH', ''))}"}
+    return env
+
 GB = 1024 ** 3
 WIP_RE = re.compile(r"\(NOT merge-ready\)|NOT MERGE-READY|^[0-9a-f]+ (WIP|DO NOT MERGE)( |:|$)")
 OWNER_EXE_RE = re.compile(r"melee[-A-Za-z0-9_]*\.exe", re.I)   # same pattern as owner-play.sh
@@ -239,8 +249,8 @@ class Workspace:
         target.mkdir(parents=True, exist_ok=True)
         fast = wt / "tools" / "rust-port" / "cargo_fast.sh"
         cargo = [self.cfg.bash, str(fast).replace("\\", "/"), *args] if fast.exists() else ["cargo", *args]
-        env = {"CARGO_TARGET_DIR": str(target), "ALLOW_SHARED_TARGET": "1", "CARGO_BUILD_JOBS": str(self.cfg.jobs),
-               **self.cfg.cargo_env(agent=(kind == "agent"))}
+        env = _cargo_env({"CARGO_TARGET_DIR": str(target), "ALLOW_SHARED_TARGET": "1",
+                          "CARGO_BUILD_JOBS": str(self.cfg.jobs), **self.cfg.cargo_env(agent=(kind == "agent"))})
         logp = self.cfg.lane_dir(lane) / "logs" / f"build-{_ts()}.log"
         t0 = time.time()
         rc = self.procs.run(self._buildlock(lane, cargo), cwd=wt / "rust" if (wt / "rust").is_dir() else wt,
@@ -673,8 +683,8 @@ class Workspace:
             return fail("fast-forward", f"{upstream} is not in this branch: `git merge {upstream}` in the lane "
                                         "(a merge, never a rebase), re-run the checks, then merge(lane) again")
         steps.append({"step": "fast-forward", "ok": True})
-        env = {"CARGO_TARGET_DIR": str(self.cfg.lane_target(lane)), "ALLOW_SHARED_TARGET": "1",
-               "CARGO_BUILD_JOBS": str(self.cfg.jobs), **self.cfg.cargo_env(agent=True)}
+        env = _cargo_env({"CARGO_TARGET_DIR": str(self.cfg.lane_target(lane)), "ALLOW_SHARED_TARGET": "1",
+                          "CARGO_BUILD_JOBS": str(self.cfg.jobs), **self.cfg.cargo_env(agent=True)})
         rust = wt / "rust" if (wt / "rust").is_dir() else wt
         rc = self.procs.run(self._buildlock(lane, ["cargo", "check", "-p", "melee", "--features", "real-net",
                                                    "-j", str(self.cfg.jobs)], light=True), cwd=rust, env=env, log=logp)
