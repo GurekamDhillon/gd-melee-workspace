@@ -18,7 +18,11 @@
 ## Decisions made in this plan
 
 - **No results screen between games (coordinator's call, Dec 8).** Today games 1 and 2 skip the results screen and only the set's last game shows it. That stays: the set intro card (Task 11) shows the score before the next game, so a results screen would repeat it. Nothing in this plan adds or removes a results screen.
-- **Unlock grace** (Task 10): see "Code that contradicts the design" at the end.
+- **Confirm step, no START lock and no unlock (owner, Dec 8).** This replaces both "START locks, START again unlocks" and the 333 ms grace. Nothing is held back, and nothing is sent before the player confirms.
+  - **Character select:** picking a fighter puts a "LOCK IN? (A) confirm · (B) back" plate on your door. A sends the lock-in (ladder set) or the declaration (guided bracket set) at once, and the LOCKED IN stamp drops. B returns to choosing. START does nothing in the set flows.
+  - **Strike board (strike, ban, pick):** A on a stage shows a faint preview slash and the same plate. A again sends the move at once (optimistic), and the slash slams on. B cancels.
+  - **Double tap:** a second A within `DOUBLE_TAP_FRAMES` counts as the confirm, even on the CSS, where the first A's pick may land a frame or two later.
+  - Plain Slippi Direct (no procedure) keeps today's START.
 
 ## UI audit defects → tasks
 
@@ -46,7 +50,7 @@ The audit is `scratch/uiaudit/REPORT.md` (Dec 8, rust-port `71012cf7e`), with it
 
 - Build and run through gdws only: `build(lane="setflow")`, `run_game(lane="setflow", scenario=..., net="loopback")`. Never use raw `cargo build` or a bare `melee.exe`. Agent runs get no OS input (use `MELEE_PAD_SCRIPT`), volume 3, and a titled hidden window from `run_game`.
 - Unit tests: `cargo test -p <crate> --lib <filter> -j 8` from `worktrees/setflow/rust` with `CARGO_TARGET_DIR=E:/Projects/Melee Workspace/_build/agents/setflow/target`. Run one cargo at a time (PC memory limits; gdws has no test tool).
-- **Logic is TDD from the start**: flow → screens, optimistic pending and rollback, never acting on a projection, the START lock rules, the set log. **The look is iterated live**: change → `build` → demo run → tell the owner "reload now" → he judges. Look tests (layout fits, 4:3 safety, shots) are written only after he says a screen looks right.
+- **Logic is TDD from the start**: flow → screens, optimistic pending and rollback, never acting on a projection, the confirm step, the set log. **The look is iterated live**: change → `build` → demo run → tell the owner "reload now" → he judges. Look tests (layout fits, 4:3 safety, shots) are written only after he says a screen looks right.
 - **Every player-facing string comes from `setflow_strings.rs`.** Swapping in the owner's approved wording is a change to that one file.
 - **Check every screen at 4 sizes:** 1280x720 and 1920x1080, each in widescreen and 4:3. Use before/after zoomed crops for visual fixes.
 - Commit per task in the lane. Push the branch only, never with force. **One gated merge** at the end (Task 14): `merge(lane="setflow")`, no `dry_run`.
@@ -84,7 +88,7 @@ The audit is `scratch/uiaudit/REPORT.md` (Dec 8, rust-port `71012cf7e`), with it
 
 **Interfaces:**
 - Produces:
-  - `pub enum S { YourStrike, Left, StrikingNow, Strikes, You, Opponent, Strike, Undo, IsStriking, WaitingFor, YourPick, Counterpick, Game, BanPick, Won, Banned, PickingNow, Ban, WonHere, Pick, LockedIn, Choosing, Unlock, LockIn, NextLoserPicks, IfNeeded, SetOver, Wins, Continue, Connection, SetPaused, Disconnected, Reconnecting, HoldZToLeave, LeavingForfeits, WaitingForResult, DiscArt, ContinueOnSite, ForfeitSet, AForfeitBBack }`
+  - `pub enum S { YourStrike, Left, StrikingNow, Strikes, You, Opponent, Strike, Undo, IsStriking, WaitingFor, YourPick, Counterpick, Game, BanPick, Won, Banned, PickingNow, Ban, WonHere, Pick, LockedIn, Choosing, LockIn, LockInQ, Confirm, Back, NextLoserPicks, IfNeeded, SetOver, Wins, Continue, Connection, SetPaused, Disconnected, Reconnecting, HoldZToLeave, LeavingForfeits, WaitingForResult, DiscArt, ContinueOnSite, ForfeitSet, AForfeitBBack }`
   - `pub fn s(k: S) -> &'static str`
   - `pub enum Flow { Off, Guided, Ladder, Fallback, Pending }`
   - `pub struct Screens { pub board: bool, pub strip: bool, pub stamps: bool, pub cards: bool, pub panel: bool, pub plate: bool, pub text_panel: bool }`
@@ -124,15 +128,16 @@ The audit is `scratch/uiaudit/REPORT.md` (Dec 8, rust-port `71012cf7e`), with it
 ```
 
 - [ ] **Step 2: Run them to see them fail.** `cargo test -p melee_modes --lib setflow`. Expected: compile errors (the items are not defined).
-- [ ] **Step 3: Implement.** `setflow_strings.rs` holds one `const TABLE: [(S, &str); N]` with the `strings.txt` placeholders verbatim, plus `S::ALL`. Any line not in `strings.txt` (`WaitingForResult`, `DiscArt`, `ContinueOnSite`, `ForfeitSet`, `AForfeitBBack`) takes today's text from `css_lines` / `panel_lines_set` where one exists ("Continue on melee.rs", "Forfeit set?", "A Forfeit  B Back"); otherwise it takes the spec's words. A file-top comment says the table is the one place for player-facing wording, awaiting the owner's approval. `flow_of` order: `!lad.on || o.mode == MODE_RANKED` → Off. `lad.phase` in `{LP_OVER, LP_REJOIN}` with `prev != Off` → `prev`. `!lad.mid_set` → Off. `lad.random_stage` → Ladder. `p.front`: GUIDED → Guided, FALLBACK → Fallback, PENDING → Pending, OFF → Ladder (a bracket set without a procedure: the game owns the lock-in).
+- [ ] **Step 3: Implement.** `setflow_strings.rs` holds one `const TABLE: [(S, &str); N]` with the `strings.txt` placeholders verbatim, plus `S::ALL`. The confirm plate's strings (`LockInQ` "LOCK IN?", `Confirm` "confirm", `Back` "back") are the coordinator's Dec 8 words; the A and B button letters are drawn as key caps (`nodes::key_cap`), not as circled glyphs the fonts lack. The table has no UNLOCK: the confirm step replaced it. Any other line not in `strings.txt` (`WaitingForResult`, `DiscArt`, `ContinueOnSite`, `ForfeitSet`, `AForfeitBBack`) takes today's text from `css_lines` / `panel_lines_set` where one exists ("Continue on melee.rs", "Forfeit set?", "A Forfeit  B Back"); otherwise it takes the spec's words. A file-top comment says the table is the one place for player-facing wording, awaiting the owner's approval. `flow_of` order: `!lad.on || o.mode == MODE_RANKED` → Off. `lad.phase` in `{LP_OVER, LP_REJOIN}` with `prev != Off` → `prev`. `!lad.mid_set` → Off. `lad.random_stage` → Ladder. `p.front`: GUIDED → Guided, FALLBACK → Fallback, PENDING → Pending, OFF → Ladder (a bracket set without a procedure: the game owns the lock-in).
 - [ ] **Step 4: Run the tests and confirm they pass.** Same command. Expected: 3 passed.
 - [ ] **Step 5: Commit.** `git commit -m "setflow: strings table and flow-to-screens mapping"`
 
-### Task 2: Optimistic moves (pending, confirm, rollback) and the projection guard
+### Task 2: Confirm step, optimistic moves (pending, confirm, rollback) and the projection guard
 
 **Files:**
 - Create: `rust/melee_modes/src/tu/setflow_opt.rs`
-- Modify: `rust/melee_modes/src/tu/slippi_css.rs` (`inputs`: call `opt_note` where a `ProcReq` is written), `rust/melee_modes/src/tu/slippi_proc.rs` (`sss_a`: same)
+- Create: `rust/melee_modes/src/tu/setflow_confirm.rs`
+- Modify: `rust/melee_modes/src/tu/slippi_css.rs` (`inputs`: call `opt_note` where a `ProcReq` is written, which from Task 10 is the confirm), `rust/melee_modes/src/tu/slippi_proc.rs` (`sss_a`: the same, from Task 9 called only on the confirm)
 
 **Interfaces:**
 - Consumes: `Proc`, `ProcReq`, `StageTile`, `TL_*`, `PS_*` (slippi_proc.rs).
@@ -145,8 +150,55 @@ The audit is `scratch/uiaudit/REPORT.md` (Dec 8, rust-port `71012cf7e`), with it
   - `pub struct Shown(Proc)`. It has no public field and no accessor that returns `&Proc`: only the view-model functions in `setflow_view.rs` (same parent module, `pub(super)` access) read it.
   - `pub fn project(p: &Proc, o: &Optimism) -> Shown`
   - `pub static OPT: HostCell<Optimism>` (a new `melee_hoststate::SELECT_OPT` slot, the same as `SELECT_PROC`)
+  - In `setflow_confirm.rs`:
+    - `pub const DOUBLE_TAP_FRAMES: u16 = 8;`
+    - `pub struct Confirm<T: Copy + PartialEq> { pub ask: Option<T>, pub a_window: u16, pub a_extra: bool }` (Default)
+    - `pub enum ConfirmAct<T> { None, Ask(T), Send(T), Cancel }`
+    - `pub fn confirm_step<T: Copy + PartialEq>(c: &mut Confirm<T>, offer: Option<T>, auto_ask: bool, a: bool, b: bool) -> ConfirmAct<T>`
+  - Inputs and result:
+    - `offer` is what this frame could confirm. On the CSS it is the door's fighter while my lock-in or declaration is not out yet. On the board it is the hovered open tile on my step with nothing pending.
+    - `auto_ask` is true on the CSS (the pick itself asks) and false on the board (A asks).
+    - `Send` is the only result that may write a lock-in, a `ProcReq` or `opt_note`.
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 1: Write the failing tests.** The confirm tests go in `setflow_confirm.rs`. `run` feeds `(offer, a, b)` per frame and returns every `ConfirmAct` that is not `None`:
+
+```rust
+fn sends<T: Copy + PartialEq>(v: &[ConfirmAct<T>]) -> usize { v.iter().filter(|x| matches!(x, ConfirmAct::Send(_))).count() }
+#[test] fn first_a_sends_nothing() {
+    let v = run(false, &[(Some(31), true, false), (Some(31), false, false), (Some(31), false, false)]);
+    assert_eq!(v, [ConfirmAct::Ask(31)]); assert_eq!(sends(&v), 0);
+    let css = run(true, &[(None, true, false), (Some(20u8), false, false)]); // the pick's A, then the fighter lands
+    assert_eq!(css, [ConfirmAct::Ask(20)]);
+}
+#[test] fn a_then_a_sends_exactly_one() {
+    let v = run(false, &[(Some(31), true, false), (Some(31), false, false), (Some(31), true, false), (None, true, false), (None, true, false)]);
+    assert_eq!(sends(&v), 1); assert!(v.contains(&ConfirmAct::Send(31)));
+}
+#[test] fn a_then_b_sends_nothing() {
+    let v = run(false, &[(Some(31), true, false), (Some(31), false, true), (Some(31), false, false), (Some(31), false, false)]);
+    assert_eq!(v, [ConfirmAct::Ask(31), ConfirmAct::Cancel]); assert_eq!(sends(&v), 0);
+    let css = run(true, &[(Some(20u8), false, false), (Some(20), false, true), (None, false, false)]);
+    assert_eq!(sends(&css), 0, "B returns to choosing");
+}
+#[test] fn double_tap_sends_one() {
+    // board: A, A two frames apart
+    let v = run(false, &[(Some(31), true, false), (Some(31), false, false), (Some(31), true, false), (None, false, false)]);
+    assert_eq!(sends(&v), 1);
+    // CSS: both A's land before the picked fighter shows (the pick lands late): the second counts as the confirm
+    let css = run(true, &[(None, true, false), (None, false, false), (None, true, false), (Some(20u8), false, false), (None, false, false)]);
+    assert_eq!(sends(&css), 1);
+    // a second A after DOUBLE_TAP_FRAMES is a fresh press, not a confirm
+    let mut late = vec![(None, true, false)]; late.extend(std::iter::repeat((None, false, false)).take(DOUBLE_TAP_FRAMES as usize));
+    late.push((None, true, false)); late.push((Some(20u8), false, false));
+    assert_eq!(sends(&run(true, &late)), 0);
+}
+#[test] fn moving_off_the_offer_cancels() {
+    let v = run(false, &[(Some(31), true, false), (Some(32), false, false), (Some(32), true, false)]);
+    assert_eq!(v, [ConfirmAct::Ask(31), ConfirmAct::Cancel, ConfirmAct::Ask(32)]);
+}
+```
+
+Then the optimism tests (`setflow_opt.rs`):
 
 ```rust
 fn strike_proc() -> Proc { /* PF_GUIDED, PH_PROCEDURE, PS_STRIKE, mine, rev 10, game 1, tiles all TL_OPEN with ONLINE_STAGES ids */ }
@@ -204,10 +256,13 @@ fn strike_proc() -> Proc { /* PF_GUIDED, PH_PROCEDURE, PS_STRIKE, mine, rev 10, 
 
 (`view_tile` and `stamp_mine` are `pub(super)` helpers of `setflow_view.rs`. Until Task 3 exists, declare them in `setflow_opt.rs` under `#[cfg(test)]` and move them in Task 3.)
 
-- [ ] **Step 2: Run them to see them fail.** `cargo test -p melee_modes --lib setflow_opt`. Expected: compile errors.
-- [ ] **Step 3: Implement.** `opt_tick` order: no move → `Idle`, after decrementing `shake`. `p.front != PF_GUIDED || p.game_no != o.game_no` → clear the move, `Idle`. `p.rev != o.base_rev`: the site shows the move (stage tile `by_me` with look in `{TL_STRUCK, TL_BANNED, TL_CHOSEN}` for a stage move; `my_char == Some(ck)` for a declaration) → `Confirmed`; otherwise → `RolledBack` with `shake = SHAKE_FRAMES` and `shake_id` = the stage id (0 for a declaration). Same rev → `frames += 1`; `frames >= OPT_OVERDUE_FRAMES` → `RolledBack`. `project` copies the Proc and overlays the pending move: a strike or ban becomes `TL_STRUCK`/`TL_BANNED`, `by_me`, with a pending flag that `Shown` carries beside the Proc; a pick becomes `TL_CHOSEN`; a declaration sets `my_char`. In `slippi_css::inputs` (the `CssAct::Req` arm) and in `slippi_proc::sss_a`, call `OPT.with(|o| opt_note(o, r, &pr))` next to the existing `PROC.with(... req = r ...)`. Do not change any existing decision function.
-- [ ] **Step 4: Run the tests, then the whole `slippi_proc` / `slippi_css` suites.** `cargo test -p melee_modes --lib slippi_` and `... setflow_opt`. Expected: all pass, and the existing tests are unchanged.
-- [ ] **Step 5: Commit.** `git commit -m "setflow: optimistic moves with site confirm/rollback; decisions never read the projection"`
+- [ ] **Step 2: Run them to see them fail.** `cargo test -p melee_modes --lib setflow_opt` and `... setflow_confirm`. Expected: compile errors.
+- [ ] **Step 3: Implement.** `opt_tick` order: no move → `Idle`, after decrementing `shake`. `p.front != PF_GUIDED || p.game_no != o.game_no` → clear the move, `Idle`. `p.rev != o.base_rev`: the site shows the move (stage tile `by_me` with look in `{TL_STRUCK, TL_BANNED, TL_CHOSEN}` for a stage move; `my_char == Some(ck)` for a declaration) → `Confirmed`; otherwise → `RolledBack` with `shake = SHAKE_FRAMES` and `shake_id` = the stage id (0 for a declaration). Same rev → `frames += 1`; `frames >= OPT_OVERDUE_FRAMES` → `RolledBack`. `project` copies the Proc and overlays the pending move: a strike or ban becomes `TL_STRUCK`/`TL_BANNED`, `by_me`, with a pending flag that `Shown` carries beside the Proc; a pick becomes `TL_CHOSEN`; a declaration sets `my_char`. In `slippi_css::inputs` (the `CssAct::Req` arm) and in `slippi_proc::sss_a`, call `OPT.with(|o| opt_note(o, r, &pr))` next to the existing `PROC.with(... req = r ...)`. Do not change any existing decision function. `confirm_step`:
+  - A `b` or an `offer` that differs from `ask` → `Cancel`. An `a` while asking → `Send`.
+  - With no ask: `offer` appearing with `auto_ask`, or an `a` with `offer` and not `auto_ask` → `Ask`.
+  - An `a` with no ask opens `a_window = DOUBLE_TAP_FRAMES`. A further `a` inside the window sets `a_extra`. An `Ask` entered while `a_extra` is set is a `Send` at once (the double tap).
+- [ ] **Step 4: Run the tests, then the whole `slippi_proc` / `slippi_css` suites.** `cargo test -p melee_modes --lib slippi_`, `... setflow_opt` and `... setflow_confirm`. Expected: all pass, and the existing tests are unchanged.
+- [ ] **Step 5: Commit.** `git commit -m "setflow: confirm step (A/A, A/B, double tap); optimistic moves with site confirm/rollback; decisions never read the projection"`
 
 ### Task 3: Set log and view models
 
@@ -387,56 +442,63 @@ Write each commented test in full with the values stated, in the style of the fi
 - Modify: `rust/melee_modes/src/tu/slippi_proc.rs` (board navigation), `rust/melee_modes/src/tu/mnstagesel.rs:3762-3768` (A uses the board's hover), `:4826-4828` (navigation feed while `sss_active`)
 
 **Interfaces:**
-- Consumes: `board()` (Task 3), `Motion` (Task 8), stage art (Task 6).
-- Produces: `pub fn board_nav(hover: usize, open: &[bool], my_step: bool, trigger: u32, stick_x: i8) -> usize` (pure; wraps; d-pad or stick flick; on my step it skips tiles that are not open, and stays put if none is open), and `pub static BOARD_HOVER: AtomicU8`. `sss_a(hover)` is now called with `Some(tiles[BOARD_HOVER].id)`.
+- Consumes: `board()` (Task 3), `Motion` (Task 8), stage art (Task 6), `confirm_step` (Task 2, `auto_ask = false`).
+- Produces: `pub static BOARD_CONFIRM: HostCell<Confirm<u16>>` (in `slippi_proc.rs`), and `BoardView` gains `pub asking: Option<u16>` (the faint preview slash and the plate). Also: `pub fn board_nav(hover: usize, open: &[bool], my_step: bool, trigger: u32, stick_x: i8) -> usize` (pure; wraps; d-pad or stick flick; on my step it skips tiles that are not open, and stays put if none is open), and `pub static BOARD_HOVER: AtomicU8`. `sss_a(Some(id))` is now called only on `ConfirmAct::Send(id)`, so A on a stage never sends by itself.
 
 - [ ] **Step 1: Write the failing tests** (`slippi_proc.rs`):
   - `board_nav_moves_and_wraps`: right from 5 → 0 with 6 open tiles; left from 0 → 5; no input → the same tile.
   - `board_nav_skips_struck` (audit #3): open `[T, F, T, F, T, T]`; right from 0 → 2 and from 2 → 4. With nothing open, the hover stays. When it is not my step, nothing is skipped (I can look), and A is still refused there by `sss_input`.
   - `board_a_strikes_hovered_tile`: `sss_input(&p, Some(tile id at hover))` is unchanged; A on an open tile at my step → `Stage{id}`.
   - In the drawing, a struck, banned or won-here tile never gets the hover frame or the large preview's name plate on my step.
+  - `board_first_a_writes_no_req`: one A on an open tile at my step leaves `PROC.req == ProcReq::None` and `OPT.mv == None`, and `BOARD_CONFIRM.ask == Some(id)`.
+  - `board_a_a_one_strike`: A then A → exactly one `ProcReq::Stage{id}` written and one `opt_note`.
+  - `board_a_b_nothing`: A then B → no request, the ask is cleared, and that B does not leave the screen (it is masked from the stage select's own B).
+  - `board_double_tap_one_strike`: A at frame 0 and frame 2 → one request.
 - [ ] **Step 2: Run them to see them fail.** `cargo test -p melee_modes --lib slippi_proc`.
-- [ ] **Step 3: Implement the input.** While `sss_active()`, the retail cursor's movement and A are taken by the board (the A path at 3762 already returns early; feed `board_nav` from the same frame's pads there). The retail Random and the B-back rules are unchanged (`block_back`).
-- [ ] **Step 4: Implement the drawing.** The board is an opaque framed screen over the retail SSS. It has the score strip, the turn banner (coral for mine, bone for theirs, strikes left, timer), the large preview with the disc name plate, the strike log (1-2-1 pips; order from `SetLog`; pool order when `!order_known`), and one row of N tiles: slash and who-plate on struck tiles, coral ring on my hover, BAN/PICK steps and dimmed WON HERE in game 2+, a pending mark on optimistic tiles and a shake on rollback. The opponent's live hover ring is **not built** (see the end of this plan). Match the mockups 01-03 in proportion.
+- [ ] **Step 3: Implement the input.** While `sss_active()`, the board takes the retail cursor's movement and A (the A path at 3762 already returns early; feed `board_nav` from the same frame's pads there). Each frame runs `confirm_step(BOARD_CONFIRM, offer, false, a, b)`, where `offer` is the hovered open tile on my step with nothing pending. `Ask` plays the move sound. `Send(id)` calls `sss_a(Some(id))`, which writes the request and `opt_note` at once. `Cancel` plays the back sound. A move of the hover cancels the ask. While asking, B is masked from the stage select; otherwise the retail Random and B-back rules are unchanged (`block_back`). The ask is cleared on screen entry and exit and whenever the step stops being mine.
+- [ ] **Step 4: Implement the drawing.** The board is an opaque framed screen over the retail SSS. It has the score strip, the turn banner (coral for mine, bone for theirs, strikes left, timer), the large preview with the disc name plate, the strike log (1-2-1 pips; order from `SetLog`; pool order when `!order_known`), and one row of N tiles: slash and who-plate on struck tiles, coral ring on my hover, BAN/PICK steps and dimmed WON HERE in game 2+, a faint preview slash and the "LOCK IN? (A) confirm · (B) back" plate on the asked tile (the strings `LockInQ`, `Confirm`, `Back`), the slash slamming on at the confirm (`Motion::Slash`), a pending mark on optimistic tiles, and a shake on rollback. The opponent's live hover ring is **not built** (see the end of this plan). Match the mockups 01-03 in proportion.
 - [ ] **Step 5: Iterate the look with the owner.** Build, then run demos 01, 02 and 03 at the 4 sizes, send him the shots and "reload now", and change until he says it looks right. Then add `board_fits_4_3` (every essential quad of demos 01-03 lies inside the 4:3 band at all 4 sizes, using `raster`'s quad list) and `board_text_fits` (no `text` call clipped by `max_w`).
-- [ ] **Step 6: Run the tests,** then a loopback strike run. `run_game(lane="setflow", net="loopback", scenario="setflow strikes loopback", ...)` uses the testfixes lane's two-instance bracket strike run and its pad scripts (commit `43a4c0363`). Expected: strikes land, the log matches the site, and `frameprof` UiNs max is < 2 ms on the SSS.
+- [ ] **Step 6: Run the tests,** then a loopback strike run. `run_game(lane="setflow", net="loopback", scenario="setflow strikes loopback", ...)` uses the testfixes lane's two-instance bracket strike run and its pad scripts (commit `43a4c0363`). Expected: strikes land, the log matches the site, and `frameprof` UiNs max is < 2 ms on the SSS. The pad scripts press A twice per strike (one script with a 2-frame double tap). Each strike logs one `procedure: ... strike stage N` line.
 - [ ] **Step 7: Commit.** `git commit -m "setflow: strike board replaces the stage select in guided sets"`
 
-### Task 10: Character select (set strip, stamps, START lock and unlock)
+### Task 10: Character select (set strip, stamps, the lock-in confirm)
 
 **Files:**
 - Create: `rust/melee/src/setflow/css.rs`
-- Modify: `rust/melee_modes/src/tu/setflow.rs` (START rule), `rust/melee_modes/src/tu/slippi_css.rs` (`inputs`: the guided `CssAct::Req(Declare)` arm and the ladder `advance` path)
+- Modify: `rust/melee_modes/src/tu/slippi_css.rs` (`inputs`: the guided `PS_CHAR` declaration and the ladder `advance` path go through the confirm), `rust/melee_modes/src/tu/slippi_proc.rs` (`guided_css`: the `PS_CHAR` START arm becomes the confirm's `Send`)
 
 **Interfaces:**
+- Consumes: `confirm_step` (Task 2, `auto_ask = true`), `Flow` (Task 1), `Stamp` (Task 3).
 - Produces:
-  - `pub const UNLOCK_GRACE: u16 = 20;` (333 ms; see the contradictions below, for the owner to check)
-  - `pub enum StartAct { Pass, Lock, Unlock, Refuse }`
-  - `pub fn start_rule(flow: Flow, start: bool, mine_locked: bool, grace_left: u16, site_confirmed: bool) -> StartAct`
-  - `Online` gains `pub lock_grace: u16`. The lock-in (`o.lock` / the `ProcReq::Declare`) is released to the host only when the grace ends.
+  - `pub static CSS_CONFIRM: HostCell<Confirm<(u8, u8)>>` (fighter and colour), in `slippi_css.rs`.
+  - `CssView` / `css()` gains `pub asking: bool` (the plate on my door).
+  - `guided_css(p, trigger, ready, ck, color, chooser, locked, confirmed: Option<(u8, u8)>)`: its START check at `PS_CHAR` is replaced by the new last parameter (`Send`'s fighter and colour). The existing `declare_step` test is updated to pass `confirmed` where it pressed START, and a START with `confirmed == None` now returns `CssAct::None`.
+  - In `Flow::Guided` and `Flow::Ladder`, the set flows, START no longer locks in or declares. In `Flow::Off` (plain Direct) it keeps today's behaviour.
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 1: Write the failing tests** (`slippi_css.rs`, driving `inputs`' pure parts the way `a_dropped_lock_in_clears_with_z_then_hold_z_leaves` does):
 
 ```rust
-#[test] fn start_locks_then_unlocks_in_grace() {
-    assert_eq!(start_rule(Flow::Ladder, true, false, 0, false), StartAct::Lock);
-    assert_eq!(start_rule(Flow::Ladder, true, true, 10, false), StartAct::Unlock);
-    assert_eq!(start_rule(Flow::Ladder, true, true, 0, false), StartAct::Refuse, "sent to the peer: no retraction");
-    assert_eq!(start_rule(Flow::Guided, true, true, 10, false), StartAct::Unlock);
-    assert_eq!(start_rule(Flow::Guided, true, true, 0, true), StartAct::Refuse, "the site confirmed: blind pick stays");
-    assert_eq!(start_rule(Flow::Off, true, false, 0, false), StartAct::Pass, "plain Direct unchanged");
-    assert_eq!(start_rule(Flow::Ladder, false, true, 10, false), StartAct::Pass);
-}
-#[test] fn grace_release_then_lock_goes_out() { /* inputs-level: Lock at frame 0 -> o.lock None until UNLOCK_GRACE frames, then Some; Unlock inside -> never sent */ }
-#[test] fn hold_z_still_leaves() { /* the existing a_dropped_lock_in_clears_with_z_then_hold_z_leaves still passes with grace on */ }
+#[test] fn css_pick_asks_and_sends_nothing() { /* ladder set, connected: the fighter becomes chosen -> CSS_CONFIRM.ask == Some((ck, color)), o.lock == None; guided PS_CHAR: PROC.req == None, OPT.mv == None */ }
+#[test] fn css_a_confirms_at_once() { /* ladder: pick, then A -> o.lock == Some((ck, color)) that same frame (no held-back window); guided: A -> PROC.req == Declare{ck, color}, opt_note made, stamp Locked{pending:true} */ }
+#[test] fn css_a_then_b_returns_to_choosing() { /* pick, B -> no lock, no req, ask cleared; the B reaches the vanilla select (the token goes back to the hand) */ }
+#[test] fn css_double_tap_locks_once() { /* A (the pick) and A two frames later, the fighter lands on frame 3 -> exactly one o.lock / one Declare */ }
+#[test] fn start_does_nothing_in_set_flows() { /* ladder set and guided: START with a fighter chosen -> no lock, no req, no ask change; plain Direct (Flow::Off): START locks in as today */ }
+#[test] fn hold_z_still_leaves() { /* the existing a_dropped_lock_in_clears_with_z_then_hold_z_leaves passes unchanged */ }
 ```
 
-- [ ] **Step 2: Run them to see them fail.** `cargo test -p melee_modes --lib setflow slippi_css`.
-- [ ] **Step 3: Implement.** The stamp shows on `Lock` at once (optimistic, pending). The host gets the lock-in or the declaration when the grace ends. `Unlock` inside the grace clears it, plays sound 0 and drops the optimistic stamp. Unselect and colour change stay blocked once the lock-in is sent (`block_unselect`). The vanilla controls that break a session stay blocked as now. The guided flow's own `Lock` on PH_READY is unchanged.
-- [ ] **Step 4: Implement the drawing.** The score strip sits in the rules-box area. The LOCKED IN stamp drops onto the door (coral for me, bone for them, pending-tinted until confirmed). "CHOOSING" has fading dots. The START hint reads LOCK IN or UNLOCK (UNLOCK only inside the grace). The vanilla grid, cursors and doors stay untouched (mockups 04-05).
-- [ ] **Step 5: Iterate the look with the owner** (demos 04 and 05 at the 4 sizes), then add `css_fits_4_3` and `css_text_fits`.
-- [ ] **Step 6: Run the tests,** then the loopback ladder-set run and the bracket run. Expected: both lock in and play game 1; the log shows `lock-in released after grace`.
-- [ ] **Step 7: Commit.** `git commit -m "setflow: set strip, lock-in stamps, START lock with an unlock grace"`
+Write each test in full with the values in its comment.
+
+- [ ] **Step 2: Run them to see them fail.** `cargo test -p melee_modes --lib slippi_css` and `... slippi_proc`.
+- [ ] **Step 3: Implement.** Each frame in a set flow runs `confirm_step(CSS_CONFIRM, offer, true, a, b)`. `offer` is `Some((ck, color))` when the door's fighter is chosen and my lock-in or declaration is not out (ladder: `o.lock.is_none() && !local`; guided: `PS_CHAR`, `mine`, not `pending`, no `my_char`).
+  - `Send` writes `o.lock` (ladder) or `ProcReq::Declare` plus `opt_note` (guided) that frame and plays sound 1.
+  - While asking, A is masked from the vanilla select, so the confirm never re-picks.
+  - B passes to the vanilla select (the unselect) and cancels the ask.
+  - Once sent, unselect and colour change stay blocked (`block_unselect`), and the vanilla controls that break a session stay blocked as now.
+  - The guided flow's own `Lock` on `PH_READY` is unchanged: it locks in by itself on the site's word for that game number.
+- [ ] **Step 4: Implement the drawing.** The score strip sits in the rules-box area. On my door, the "LOCK IN? (A) confirm · (B) back" plate shows while asking, then the LOCKED IN stamp drops (`Motion::StampDrop`): coral for me, bone for them, pending-tinted until the site confirms a declaration. "CHOOSING" has fading dots. The vanilla grid, cursors and doors stay untouched (mockups 04-05; the plate is new, so its look is the owner's to judge).
+- [ ] **Step 5: Iterate the look with the owner** (demos 04 and 05 at the 4 sizes, plus a demo `10` for the plate), then add `css_fits_4_3` and `css_text_fits`.
+- [ ] **Step 6: Run the tests,** then the loopback ladder-set run and the bracket run, with pad scripts that pick, then A (one script with a 2-frame double tap). Expected: both lock in and play game 1. The log shows one `locked in` (ladder) or one `declares fighter` (bracket) per game, and no START lock-in line.
+- [ ] **Step 7: Commit.** `git commit -m "setflow: set strip, lock-in stamps, A-to-confirm lock-in"`
 
 ### Task 11: Set intro card and set-over card
 
@@ -529,7 +591,7 @@ Write each commented test in full with the values stated, in the style of the fi
 1. **Rendering path.** The spec names `fe_panel_*` and the `gw_Kit` texture helpers. In the Rust build those are C functions of the legacy build (`src/melee/gm/gmfrontend.c`, `pc/platform/gw_kit.c`). Rust reaches them only as oracle `ext` stubs (`gmfrontend.rs:381-384`), which panic "not ported" outside the oracle. The Rust build's UI path is the gd-ui host renderer (`melee_modhost::ui::cmd::Batch` + `melee_gx::ui::Atlas`), the one `settings_overlay.rs` uses. This plan draws there (Task 7).
 2. **Fonts.** The Rust UI host ships Inter, JetBrains Mono, Bricolage Grotesque and Source Sans 3. It has no Barlow Condensed and no Hasklig, so Task 5 adds them.
 3. **Stage disc art.** Fighter icons and portraits already come from the disc in Rust (`melee_engine/src/fighter_art.rs`). Stage icons, previews and name plates do not: the only stage-art code is `mnStageSel_PcArt*`, on live objects for the legacy Atlas screen. Task 6 adds a descriptor decoder.
-4. **START again unlocks.** The lock-in leaves the select at once and has no retraction. `slippi_css_host.rs:534-553` sends the selections once and sets `local_ready`, and unselect is blocked once locked (`block_unselect`, as Hero and Slippi do). A pending bracket declaration is POSTed to the site the same tick (`ladder_ranked.rs:920-925`), and the site has no withdraw. Unlocking after either would need a protocol or site change, which the spec rules out. **Plan's call, for the owner to check:** the stamp shows at once, and the lock-in or declaration is held locally for `UNLOCK_GRACE` = 20 frames (333 ms) before it goes out; START inside that window unlocks. After it, there is no unlock. This adds up to 333 ms between the lock-in and the match start or the site's answer, and none in fights.
+4. **START again unlocks. Resolved (owner, Dec 8).** The code ruled it out: the lock-in leaves at once with no retraction (`slippi_css_host.rs:534-553`, `block_unselect`), and a declaration is POSTed the same tick with no withdraw on the site (`ladder_ranked.rs:920-925`). The owner replaced START lock/unlock, and the grace window considered for it, with an A-to-confirm step on both screens (see Decisions). Nothing is sent before the confirm, so no withdraw is ever needed and nothing is held back. Tasks 2, 9 and 10.
 5. **Opponent live hover.** Only the reserved bit `FEAT_HOVER_MIRROR` exists, with no message to carry it. A message would be a protocol addition, so the feature is not built (the spec's own fallback).
 6. **Strike log order, round name and the game list are not in the site's state.** `ladder_proc::ProcState` has per-stage `cell`/`by` but no move order, no round ("WINNERS R2") and no per-game stage history, and no site change is allowed. The plan records the order and the game stages as this client sees them (`SetLog`). On a mid-procedure entry it falls back to pool order. The strip shows the event name in place of the round.
 7. **No explicit refusal signal.** A 409 only replaces the state (`ladder_client.rs:1351-1356`), and `pending` clears when the rev moves or after 300 frames. Rollback is therefore detected as "the rev moved and my move is not in it" (Task 2), not from a refusal flag.
