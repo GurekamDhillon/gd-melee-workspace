@@ -13,7 +13,8 @@ NVIDIA GPU, `h264_nvenc`; the exe has no software fallback), checks the mp4 and 
   `engine_sha256[:12]` (a `not_exact` clip is retried once per new engine).
 - **Owner first.** While `scratch/.light-run.lock/owner` reads `owner-play` (or the lock dir exists and `owner` is
   unreadable) it claims nothing; a running render is killed (process tree) and the job handed back as `paused`.
-  Everything runs at below-normal priority, with no console window.
+  Everything runs at below-normal priority, with no console window, inside a Windows job object that kills
+  any render (and its ffmpeg) when the worker exits; the exe's `.partial/*.part` leftovers are deleted.
 - **Exe env.** `MELEE_VOLUME=3`, `MELEE_PAD_IGNORE_ADAPTER=1`, `MELEE_WINDOW_TITLE="clip-worker <build> moment <id>"`,
   `MELEE_OWNER_PLAY_LOCK`, `MELEE_FFMPEG` (the checked ffmpeg). The clip's sound is the engine's capture of the
   mix, which the master volume does not scale; every clip's loudest sample must be above -40 dB or it is not uploaded.

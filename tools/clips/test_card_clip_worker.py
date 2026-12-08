@@ -408,7 +408,7 @@ def test_local_files_are_deleted_after_every_outcome(cfg, name):
 
 
 def test_a_lost_upload_or_replay_posts_no_fail(cfg):
-    for http in (FakeHttp([dict(JOB)], upload=w.ApiError(409, "lease")), FakeHttp([dict(JOB)], replay=w.ApiError(404))):
+    for http in (FakeHttp([dict(JOB)], upload=w.ApiError(409, "lease")), FakeHttp([dict(JOB)], replay=w.ApiError(409))):
         make_worker(cfg, http).run_once()
         assert "fail" not in http.kinds()
 
@@ -521,3 +521,108 @@ def test_fake_renderer_nvenc_end_to_end(cfg, quiet, monkeypatch):
     else:
         assert http.kinds() == ["claim", "replay", "upload"], http.log
         assert http.log[-1][1]["len"] > 1000
+
+
+# ---- review fixes -------------------------------------------------------------------------------------------------
+
+def test_a_replay_the_site_lacks_is_failed_not_left_to_expire(cfg):
+    http = FakeHttp([dict(JOB)], replay=w.ApiError(404))
+    make_worker(cfg, http).run_once()
+    assert http.log[-1] == ("fail", {"moment": 17, "reason": "error"})
+
+
+def test_a_local_error_never_strands_a_lease(ws):
+    cfg = w.load_config(write_cfg(ws, slots=2))
+    jobs = [dict(JOB), dict(JOB, moment=18)]
+    http = FakeHttp(jobs)
+
+    def boom(*a, **k):
+        raise PermissionError("log file locked")
+    wk = make_worker(cfg, http, popen=boom)
+    wk.render_poll = 0
+    real = w.render
+    try:
+        w.render = lambda *a, **k: (_ for _ in ()).throw(PermissionError("locked"))
+        wk.run_once()
+    finally:
+        w.render = real
+    assert wk.held == set()
+    assert ("fail", {"moment": 17, "reason": "error"}) in http.log
+    assert ("fail", {"moment": 18, "reason": "error"}) in http.log
+
+
+def test_owner_playing_between_jobs_hands_the_next_back_untouched(ws):
+    cfg = w.load_config(write_cfg(ws, slots=2))
+    http = FakeHttp([dict(JOB), dict(JOB, moment=18)])
+    wk = make_worker(cfg, http)
+    real = http.upload
+
+    def upload_then_owner(*a):
+        owner_lock(ws)
+        return real(*a)
+    http.upload = upload_then_owner
+    wk.run_once()
+    assert http.kinds() == ["claim", "replay", "upload", "fail"]
+    assert http.log[-1] == ("fail", {"moment": 18, "reason": "paused"})
+
+
+def test_killed_render_partials_are_deleted(cfg):
+    part = cfg.work_dir / ".partial"
+
+    def popen(cmd, **kw):
+        part.mkdir(parents=True, exist_ok=True)
+        for ext in ("mp4", "wav", "mux"):
+            (part / f"17.mp4.{ext}.part").write_bytes(b"x")
+        (part / "99.mp4.mp4.part").write_bytes(b"someone else's")
+        return FakeProc(cmd, finish_after=10, on_poll=lambda p: setattr(p, "rc", p.rc), rc=0, write=False)
+
+    http = FakeHttp([dict(JOB)], hb={"lost": [17]})
+    wk = make_worker(cfg, http, popen=popen)
+    wk.held.add(17)
+    wk.beat()
+    wk.run_once()
+    assert sorted(p.name for p in part.iterdir()) == ["99.mp4.mp4.part"]
+    assert [p.name for p in w.partials(cfg.work_dir)] == ["99.mp4.mp4.part"]
+
+
+def test_render_kills_the_exe_when_the_worker_is_interrupted():
+    p = FakeProc(["x"], finish_after=10 ** 6, write=False)
+
+    def stop():
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        w.render(["x"], {}, stop, popen=lambda *a, **k: p, kill=fake_kill, sleep=lambda s: None)
+    assert p.killed
+
+
+def test_redirects_are_refused_and_the_key_is_not_carried():
+    import urllib.request
+    h = w.Http("https://s.example", "cw_" + "0" * 64)
+    handler = w._NoRedirect()
+    req = urllib.request.Request("https://s.example/v1/clips/claim")
+    assert handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/") is None
+    seen = []
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"{}"
+    h2 = w.Http("https://s.example", "cw_" + "1" * 64, opener=lambda r, timeout: seen.append(r) or Resp())
+    h2.fail(1, "error")
+    assert "Authorization" not in seen[0].headers and seen[0].unredirected_hdrs["Authorization"].startswith("Bearer ")
+
+
+def test_caps_in_the_config_are_checked(ws):
+    for bad in (["GPU", "nvenc"], ["gpu"], ["x"] * 3 + [f"c{i}" for i in range(16)] + ["gpu", "nvenc"]):
+        with pytest.raises(w.ConfigError, match="caps"):
+            w.load_config(write_cfg(ws, caps=bad))
+    assert w.load_config(write_cfg(ws, caps=["gpu", "nvenc", "gpu", "big-vram"])).caps == ("gpu", "nvenc", "big-vram")
+
+
+def test_a_full_length_window_passes_the_duration_check():
+    d = json.loads(GOOD_PROBE)
+    d["streams"][0]["duration"] = "8.016667"
+    d["format"]["duration"] = "8.064000"  # AAC padding past the video
+    assert w.parse_probe(json.dumps(d))[0]
+    d["streams"][0]["duration"] = "8.5"
+    assert not w.parse_probe(json.dumps(d))[0]

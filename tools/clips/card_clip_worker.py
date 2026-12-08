@@ -54,7 +54,8 @@ NEEDS = ("gpu", "nvenc")
 MAX_SPAN = 480  # frames (8 s); the server caps the window there too
 RENDER_TIMEOUT = 600.0  # seconds of wall time before a render counts as hung
 MIN_FREE_BYTES = 20 << 30  # disk hygiene: claim nothing under 20 GB free
-QUIET_DB = -40.0  # a clip whose loudest sample is below this is treated as silent
+QUIET_DB = -40.0
+MAX_VIDEO_SECS = (MAX_SPAN + 1) / 60 + 0.05  # 481 frames at 60 fps, plus rounding  # a clip whose loudest sample is below this is treated as silent
 
 # melee clip exit codes (rust/melee/src/clip.rs): 0 ok, 3 nothing (auto only), 4 not exact, 5 encoder stall, 6 CPU game
 EXIT_REASONS = {0: "ok", 4: "not_exact", 5: "encoder"}
@@ -120,7 +121,9 @@ def load_config(path: str | os.PathLike) -> Config:
     slots = int(raw.get("slots", 1))
     if not 1 <= slots <= 8:
         raise ConfigError(f"{path}: `slots` must be 1..8")
-    caps = tuple(str(c) for c in raw.get("caps", NEEDS))
+    caps = tuple(dict.fromkeys(str(c) for c in raw.get("caps", NEEDS)))
+    if len(caps) > 16 or not all(re.fullmatch(r"[a-z0-9_-]{1,32}", c) for c in caps) or not set(NEEDS) <= set(caps):
+        raise ConfigError(f"{path}: `caps`: at most 16 names of a-z 0-9 _ -, including gpu and nvenc")
     return Config(
         site=site, name=str(raw["name"]), key_file=Path(raw["key_file"]), engine_exe=exe, engine_sha256=sha,
         workspace=ws, work_dir=Path(raw["work_dir"]), engine_build=str(raw.get("engine_build", "")),
@@ -262,24 +265,39 @@ def render(cmd: list[str], env: dict, stop: Callable[[], str | None], log_path: 
             out.close()
         log.error("render: could not start the engine: %s", e.strerror or type(e).__name__)
         return "error"
+    finished = False
     try:
         t0 = clock()
         while True:
             rc = proc.poll()
             if rc is not None:
+                finished = True
                 return EXIT_REASONS.get(rc, "error")
             why = stop()
             if why:
                 kill(proc)
+                finished = True
                 return why
             if clock() - t0 > timeout:
                 log.error("render: no exit after %.0f s; killed", timeout)
                 kill(proc)
+                finished = True
                 return "error"
             sleep(poll)
     finally:
+        if not finished:  # an exception or interrupt here: never leave the exe rendering on its own
+            kill(proc)
         if log_path:
             out.close()
+
+
+def partials(work_dir: Path, moment: int | None = None) -> list[Path]:
+    """The exe's half-made files (<out dir>/.partial/<out name>.<ext>.part), left behind when a render is killed."""
+    d = work_dir / ".partial"
+    if not d.is_dir():
+        return []
+    pat = f"{moment}.mp4.*.part" if moment is not None else "*.part"
+    return list(d.glob(pat))
 
 
 def scrub(path: Path, secret: str) -> None:
@@ -313,10 +331,10 @@ def parse_probe(text: str) -> tuple[bool, str]:
     if not any(s.get("codec_type") == "audio" for s in streams):
         return False, "no audio stream"
     try:
-        dur = float(d.get("format", {}).get("duration"))
+        dur = float(v.get("duration") or d.get("format", {}).get("duration"))
     except (TypeError, ValueError):
         return False, "no duration"
-    if not 0.0 < dur <= 8.05:
+    if not 0.0 < dur <= MAX_VIDEO_SECS:  # the video's own length: AAC padding may run the container a bit longer
         return False, f"duration {dur:.2f} s (want up to 8 s)"
     return True, f"h264 1280x720 60 fps, {dur:.2f} s"
 
@@ -363,19 +381,28 @@ class ApiError(Exception):
         self.status, self.code = status, code
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error (urllib then raises HTTPError): the key never follows a Location elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Http:
     """The worker API (`Authorization: Bearer cw_…`). The key lives only in this object and is never shown."""
 
-    def __init__(self, site: str, key: str, timeout: float = 60.0, opener=urllib.request.urlopen):
-        self.site, self._key, self.timeout, self._open = site.rstrip("/"), key, timeout, opener
+    def __init__(self, site: str, key: str, timeout: float = 60.0, opener=None):
+        self.site, self._key, self.timeout = site.rstrip("/"), key, timeout
+        self._open = opener or urllib.request.build_opener(_NoRedirect).open
 
     def __repr__(self) -> str:
         return f"Http({self.site!r}, key=<hidden>)"
 
     def _req(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None) -> bytes:
-        h = {"Authorization": f"Bearer {self._key}", "User-Agent": "card-clip-worker"}
+        h = {"User-Agent": "card-clip-worker"}
         h.update(headers or {})
         req = urllib.request.Request(self.site + path, data=body, method=method, headers=h)
+        req.add_unredirected_header("Authorization", f"Bearer {self._key}")
         try:
             with self._open(req, timeout=self.timeout) as r:
                 return r.read()
@@ -487,10 +514,20 @@ class Worker:
         jobs = self.http.claim(self.cfg.engine_id, slots, caps)
         if not jobs:
             return "idle"
+        ids = {j["moment"] for j in jobs if isinstance(j, dict) and isinstance(j.get("moment"), int)}
         with self.lock:
-            self.held |= {j["moment"] for j in jobs if isinstance(j, dict) and isinstance(j.get("moment"), int)}
-        for job in jobs:
-            self.do_job(job)
+            self.held |= ids
+        left = list(jobs)
+        try:
+            while left:
+                self.do_job(left.pop(0))
+        finally:
+            for job in left:  # only reached when something above raised: hand the rest back, stop renewing them
+                m = job.get("moment") if isinstance(job, dict) else None
+                if isinstance(m, int):
+                    self._fail(m, "paused")
+                    with self.lock:
+                        self.held.discard(m)
         return "done"
 
     def do_job(self, job: dict) -> str:
@@ -504,14 +541,22 @@ class Worker:
             return "error"
         m = job["moment"]
         wd = self.cfg.work_dir
-        wd.mkdir(parents=True, exist_ok=True)
         slp, mp4, rlog = wd / f"{m}.slp", wd / f"{m}.mp4", wd / "last-render.log"
         outcome = "error"
         try:
-            outcome = self._job(job, slp, mp4, rlog)
+            if self.stop_reason(m) == "paused":
+                self._fail(m, "paused")
+                outcome = "paused"
+            else:
+                wd.mkdir(parents=True, exist_ok=True)
+                outcome = self._job(job, slp, mp4, rlog)
+            return outcome
+        except Exception as e:  # noqa: BLE001 - one job's local trouble never strands its lease
+            log.error("moment %s: %s: %s", m, type(e).__name__, e)
+            self._fail(m, "error")
             return outcome
         finally:
-            for p in (slp, mp4):
+            for p in (slp, mp4, *partials(wd, m)):
                 try:
                     p.unlink()
                 except FileNotFoundError:
@@ -528,8 +573,9 @@ class Worker:
         try:
             self.http.replay(m, slp)
         except ApiError as e:
-            if e.status in (404, 409):
-                return "lost"  # no lease any more (or the job is gone): not ours to fail
+            if e.status == 409:
+                return "lost"
+            # 404: no lease any more (then fail answers a harmless 409) or the site has no .slp for it: count it
             self._fail(m, "error")
             return "error"
         except Exception as e:  # noqa: BLE001
@@ -584,6 +630,46 @@ class Worker:
 def heartbeat_loop(w: Worker, stop: threading.Event, every: float = 30.0) -> None:
     while not stop.wait(every):
         w.beat()
+
+
+_JOB = None
+
+
+def kill_children_with_me() -> None:
+    """Windows: put this process in a job object that kills every process in it when the worker exits (the scheduled
+    task ended, a crash), so a melee.exe or its ffmpeg never renders on alone through owner play. Children join the
+    job when they start; the job also holds them below normal priority."""
+    global _JOB
+    if os.name != "nt":
+        return
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("Basic", Basic), ("Io", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = wintypes.HANDLE
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = k.CreateJobObjectW(None, None)
+    info = Extended()
+    info.Basic.LimitFlags = 0x2000 | 0x20  # KILL_ON_JOB_CLOSE | PRIORITY_CLASS
+    info.Basic.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS
+    if not job or not k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) \
+            or not k.AssignProcessToJobObject(job, k.GetCurrentProcess()):
+        log.warning("job object not set (error %d): a render may outlive a killed worker", ctypes.get_last_error())
+        return
+    _JOB = job  # held open for the worker's life; closing it (exit) kills the renders
 
 
 def lower_own_priority() -> None:
@@ -675,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(a.config)
     lower_own_priority()
     if a.render_local:
+        kill_children_with_me()
         if a.frm is None or a.to is None or not a.out:
             ap.error("--render-local needs --from, --to and --out")
         return local_render(cfg, Path(a.render_local), a.frm, a.to, Path(a.out))
@@ -702,6 +789,9 @@ def main(argv: list[str] | None = None) -> int:
     if not iso.is_file():
         log.error("the GW_ISO_VANILLA disc is not a file")
         return 1
+    kill_children_with_me()
+    for p in partials(cfg.work_dir):  # left by a render killed with an earlier worker
+        p.unlink(missing_ok=True)
     w = Worker(cfg, Http(cfg.site, read_key(cfg.key_file)), iso)
     stop = threading.Event()
     hb = threading.Thread(target=heartbeat_loop, args=(w, stop), daemon=True, name="heartbeat")
