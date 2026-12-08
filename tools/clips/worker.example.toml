@@ -1,0 +1,15 @@
+# Card clip worker config. Copy to scratch/clips/worker.toml (git-ignored) and fill in.
+site = "https://bracket.gsd.sh"            # staging first; https only (http only for localhost)
+name = "desktop"                           # this machine; the worker key's label
+key_file = "E:/Projects/Melee Workspace/scratch/clips/worker.key"   # one line: cw_<64 hex>; never printed
+# The pinned engine: an owner/candidate build, never a lane build (worktrees/ or _build/agents/ are refused).
+engine_exe = "E:/Projects/Melee Workspace/scratch/slippiplay/melee-dec8.exe"
+engine_sha256 = "a01e05c9dbd6bb850a6e9ec1d13a599989da3f73c0d60d873d814f3d3e80aa7b"
+engine_build = "rust-port 71012cf7e"       # shown in the window title and the log
+workspace = "E:/Projects/Melee Workspace"  # .env (GW_ISO_VANILLA) and scratch/.light-run.lock live here
+work_dir = "E:/Projects/Melee Workspace/scratch/clips/work"   # replay + mp4 per job (deleted after), worker.log
+ffmpeg = "ffmpeg"                          # must list h264_nvenc
+ffprobe = "ffprobe"
+poll_secs = 60                             # wait between empty claims, and while the owner plays
+slots = 1                                  # jobs claimed at once (rendered one after another)
+caps = ["gpu", "nvenc"]                    # advertised only once nvidia-smi and h264_nvenc check out
