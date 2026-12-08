@@ -178,3 +178,14 @@ Each motion is short (≤ 250 ms) and input is never locked during one.
    on the retail screen, and nothing clashes with Atlas.
 6. **The legal stage count** stays six (`stages: [StageTile; 6]`). The board lays out N tiles,
    so a different event stage list needs no redesign.
+
+## Owner decision, Dec 8: a confirm step on both screens
+
+This replaces "START locks in / START unlocks" and call 1's unlock rule.
+
+- **Character select.** Picking a character puts a "LOCK IN? Ⓐ confirm · Ⓑ back" plate on your
+  door. A sends the lock-in or declaration at once, and the stamp drops. B goes back to
+  choosing. Nothing is sent before the confirm, so no withdraw is needed.
+- **Strike board.** A on a stage shows a faint preview slash and the same plate. A again sends
+  the strike, ban or pick (optimistic), and the slash slams on. B cancels.
+- **Double-tapping A** confirms. Once you confirm, nothing is held back.
